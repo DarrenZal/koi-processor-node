@@ -108,7 +108,18 @@ print(json.dumps(p))
 ")
 
 REMOTE_NAME=$(echo "$REMOTE_PROFILE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('node_name','unknown'))")
-REMOTE_RID=$(echo "$REMOTE_PROFILE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('node_rid',''))")
+# The peer controls node_rid and node_name. Every value from the peer reaches Python
+# as an argument or through the environment, never pasted into Python source.
+# node_rid is also shown at the fingerprint prompt and used as a database key, so it
+# is checked on the JSON value itself (before the shell can strip a trailing newline):
+# anything but 1-200 printable ASCII characters without spaces is refused.
+REMOTE_RID=$(echo "$REMOTE_PROFILE" | python3 -c "
+import json, re, sys
+v = json.load(sys.stdin).get('node_rid', '')
+if not isinstance(v, str) or (v and not re.fullmatch('[!-~]{1,200}', v)):
+    sys.exit(3)
+print(v)
+") || log_fatal "Remote node_rid is not printable ASCII without spaces (at most 200 characters); refusing to continue"
 REMOTE_KOI_KEY=$(echo "$REMOTE_PROFILE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('public_key',''))")
 
 if [[ -z "$REMOTE_RID" ]]; then
@@ -122,7 +133,13 @@ if [[ ! "$REMOTE_RID" =~ $NODE_RID_RE ]]; then
     log_fatal "Refusing: the remote node_rid is not a well-formed node RID"
 fi
 
-log_info "Remote node: $REMOTE_NAME ($REMOTE_RID)"
+# node_name is only ever shown as a JSON string (a newline or terminal control code
+# prints as an escape). The ESCAPED form is capped at 49 printed characters, so the
+# longest prompt line stays within 80 columns and padding (spaces or wide escapes)
+# cannot wrap a forged line into view.
+REMOTE_NAME_SHOWN=$(python3 -c 'import json,sys; s=json.dumps(sys.argv[1]); print(s if len(s) <= 49 else s[:46] + "...")' "$REMOTE_NAME")
+
+log_info "Remote node: $REMOTE_NAME_SHOWN ($REMOTE_RID)"
 
 # ============================================
 # STEP 3: Verify KOI key against peer registry
@@ -160,7 +177,7 @@ log_info "Step 4: TOFU fingerprint verification..."
 REMOTE_FINGERPRINT=$(compute_koi_fingerprint "$REMOTE_KOI_KEY")
 
 echo ""
-echo "  Remote node: $REMOTE_NAME"
+echo "  Remote node: $REMOTE_NAME_SHOWN"
 echo "  Node RID:    $REMOTE_RID"
 echo "  Key fingerprint: $REMOTE_FINGERPRINT"
 echo ""
@@ -237,7 +254,7 @@ log_info "Step 7: Approving local outbound edge..."
 ensure_python_module "psycopg2" "psycopg2-binary"
 
 echo ""
-echo "  Approve outbound edge to $REMOTE_NAME?"
+echo "  Approve outbound edge to $REMOTE_NAME_SHOWN?"
 echo "  This allows them to poll your events."
 read -rp "  [y/N]: " approve_outbound
 
@@ -253,9 +270,10 @@ elif [[ "$approve_outbound" == "y" || "$approve_outbound" == "Y" ]]; then
     # Look up the outbound edge_rid from the database
     LOCAL_NODE_RID=$(echo "$LOCAL_PROFILE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('node_rid',''))")
     # Values reach Python through the environment, never pasted into its source: REMOTE_RID
-    # comes from the remote's /health, so pasting it would let that node run code here.
+    # comes from the remote's /health, so pasting it would let that node run code here. An
+    # edge_rid that is not printable ASCII is refused rather than shown or sent, as in step 7b.
     OUTBOUND_EDGE_RID=$(CP_LOCAL_NODE_RID="$LOCAL_NODE_RID" CP_REMOTE_RID="$REMOTE_RID" python3 -c "
-import psycopg2, os
+import psycopg2, os, re
 pg_url = os.environ.get('POSTGRES_URL', 'postgresql:///personal_koi')
 conn = psycopg2.connect(pg_url)
 cur = conn.cursor()
@@ -266,18 +284,23 @@ cur.execute('''
 ''', (os.environ['CP_LOCAL_NODE_RID'], os.environ['CP_REMOTE_RID']))
 row = cur.fetchone()
 conn.close()
-print(row[0] if row else '')
+print(('' if not row else row[0] if re.fullmatch('[!-~]+', row[0] or '') else 'UNSAFE'))
 " 2>/dev/null || echo "")
 
-    if [[ -z "$OUTBOUND_EDGE_RID" ]]; then
+    if [[ "$OUTBOUND_EDGE_RID" == "UNSAFE" ]]; then
+        log_warn "Outbound edge to $REMOTE_NAME_SHOWN left as is: its stored edge_rid is not printable ASCII"
+        OUTBOUND_STATUS="REFUSED (stored edge_rid is not printable ASCII)"
+    elif [[ -z "$OUTBOUND_EDGE_RID" ]]; then
         log_warn "No PROPOSED outbound edge found — may already be approved"
         OUTBOUND_STATUS="UNKNOWN (no PROPOSED edge found)"
     else
-        # Approve via edge_rid (API requires edge_rid, not target_node)
+        # Approve via edge_rid (API requires edge_rid, not target_node). The body is
+        # built by json.dumps, and a failed request is reported, not fatal.
+        APPROVE_BODY=$(python3 -c 'import json,sys; print(json.dumps({"edge_rid": sys.argv[1]}))' "$OUTBOUND_EDGE_RID")
         APPROVE_RESULT=$(curl -sf -X POST \
             -H "Content-Type: application/json" \
             -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
-            -d "{\"edge_rid\": \"$OUTBOUND_EDGE_RID\"}" \
+            -d "$APPROVE_BODY" \
             "${LOCAL_URL}/koi-net/edges/approve" 2>/dev/null) || APPROVE_RESULT=""  # under set -e a failed curl would end the script silently
 
         if echo "$APPROVE_RESULT" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('status')=='approved' else 1)" 2>/dev/null; then
@@ -294,36 +317,57 @@ else
 fi
 
 # ============================================
-# STEP 7b: Approve local inbound edge, when the handshake deferred it
+# STEP 7b: Approve local inbound edge
 # ============================================
-# A node with deferral on (KOI_NET_DEFER_UNKNOWN_HANDSHAKE, see the conformance register,
-# entry 26) leaves an unknown node's inbound edge, the one that lets this node poll it,
-# PROPOSED. Nothing to do when it is already APPROVED.
+# A handshake never approves the inbound edge. Step 6 left it PROPOSED
+# with the event types the peer declared, and approval keeps those types, so they
+# are shown before asking. They come from the peer, so a row holding anything but
+# printable ASCII is refused rather than shown, and the types are shown as JSON.
+
+log_info "Step 7b: Approving local inbound edge..."
+
+# The peer's node name is shown as REMOTE_NAME_SHOWN, the JSON string set in step 2.
 
 LOCAL_NODE_RID=${LOCAL_NODE_RID:-$(echo "$LOCAL_PROFILE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('node_rid',''))")}
 # Values reach Python through the environment, never pasted into its source (see step 7).
-INBOUND_EDGE_RID=$(CP_LOCAL_NODE_RID="$LOCAL_NODE_RID" CP_REMOTE_RID="$REMOTE_RID" python3 -c "
-import psycopg2, os
+INBOUND_ROW=$(CP_LOCAL_NODE_RID="$LOCAL_NODE_RID" CP_REMOTE_RID="$REMOTE_RID" python3 -c "
+import psycopg2, os, json, re
 pg_url = os.environ.get('POSTGRES_URL', 'postgresql:///personal_koi')
 conn = psycopg2.connect(pg_url)
 cur = conn.cursor()
 cur.execute('''
-    SELECT edge_rid FROM koi_net_edges
-    WHERE source_node = %s AND target_node = %s AND status = 'PROPOSED'
+    SELECT edge_rid, status, rid_types FROM koi_net_edges
+    WHERE source_node = %s AND target_node = %s AND edge_type = 'POLL'
     ORDER BY created_at DESC LIMIT 1
 ''', (os.environ['CP_REMOTE_RID'], os.environ['CP_LOCAL_NODE_RID']))
 row = cur.fetchone()
 conn.close()
-print(row[0] if row else '')
+if row:
+    vals = [row[0] or '', row[1] or ''] + [t or '' for t in (row[2] or [])]
+    safe = all(re.fullmatch('[!-~]+', v) for v in vals)
+    print(chr(9).join([row[0], row[1], json.dumps(list(row[2] or []))]) if safe else 'UNSAFE')
+else:
+    print('')
 " 2>/dev/null || echo "")
+IFS=$'\t' read -r INBOUND_EDGE_RID INBOUND_STATUS INBOUND_TYPES <<< "$INBOUND_ROW"
 
-if [[ -n "$INBOUND_EDGE_RID" ]]; then
+if [[ "$INBOUND_ROW" == "UNSAFE" ]]; then
+    INBOUND_STATUS="REFUSED (peer-supplied values are not printable ASCII)"
+    INBOUND_EDGE_RID=""
+    log_warn "Inbound edge from $REMOTE_NAME_SHOWN left as is: its stored values are not printable ASCII"
+elif [[ -z "$INBOUND_EDGE_RID" ]]; then
+    INBOUND_STATUS="UNKNOWN (no inbound edge found)"
+    log_warn "No inbound edge from $REMOTE_NAME_SHOWN found"
+elif [[ "$INBOUND_STATUS" != "PROPOSED" ]]; then
+    log_info "Inbound edge is $INBOUND_STATUS, left unchanged"
+else
     echo ""
-    echo "  Approve inbound edge from $REMOTE_NAME?"
-    echo "  This lets your node poll their events, and lets $REMOTE_NAME broadcast events to your node"
-    echo "  while the membrane is on. Every new inbound edge waits for this approval."
+    echo "  Approve inbound edge from $REMOTE_NAME_SHOWN?"
+    echo "  This lets this node poll and apply their events of these types:"
+    echo "    ${INBOUND_TYPES:-[]}"
     read -rp "  [y/N]: " approve_inbound
     if [[ "$approve_inbound" == "y" || "$approve_inbound" == "Y" ]] && [[ -z "${LOCAL_ADMIN_TOKEN:-}" ]]; then
+        INBOUND_STATUS="PROPOSED (not approved: no admin token)"
         log_warn "No admin token (KOI_ADMIN_TOKEN or $LOCAL_TOKEN_FILE); approve later with POST /koi-net/edges/approve"
     elif [[ "$approve_inbound" == "y" || "$approve_inbound" == "Y" ]]; then
         ADMIN_TOKEN="$LOCAL_ADMIN_TOKEN"  # step 6's token: KOI_ADMIN_TOKEN first, then the file, as the server reads it
@@ -334,11 +378,14 @@ if [[ -n "$INBOUND_EDGE_RID" ]]; then
             -d "$APPROVE_BODY" \
             "${LOCAL_URL}/koi-net/edges/approve" 2>/dev/null) || APPROVE_RESULT=""  # a failed curl must not end the script (set -e)
         if echo "$APPROVE_RESULT" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('status')=='approved' else 1)" 2>/dev/null; then
+            INBOUND_STATUS="APPROVED"
             log_info "Inbound edge approved: $INBOUND_EDGE_RID"
         else
+            INBOUND_STATUS="FAILED (approve request failed)"
             log_warn "Edge approval failed for $INBOUND_EDGE_RID"
         fi
     else
+        INBOUND_STATUS="PROPOSED (not approved)"
         log_info "Inbound edge left as PROPOSED"
     fi
 fi
@@ -354,7 +401,8 @@ if [[ -n "$PEER_ALIAS" ]]; then
     if [[ -f "$ADMIN_TOKEN_FILE" ]]; then
         ADMIN_TOKEN=$(cat "$ADMIN_TOKEN_FILE")
 
-        # Insert alias via the API or directly
+        # Insert alias via the API or directly. Alias and node RID reach Python through the
+        # environment, never its source.
         CP_PEER_ALIAS="$PEER_ALIAS" CP_REMOTE_RID="$REMOTE_RID" python3 -c "
 import psycopg2, os
 pg_url = os.environ.get('POSTGRES_URL', 'postgresql:///personal_koi')
@@ -463,10 +511,11 @@ if [[ -n "$PEER_ALIAS" ]]; then
         fi
         if [[ -n "$ADMIN_TOKEN" ]]; then
             echo "Configuring vault sync with $PEER_ALIAS (folder: $SHARED_FOLDER)..."
+            VAULT_BODY=$(python3 -c 'import json,sys; print(json.dumps({"peer": sys.argv[1], "shared_folder": sys.argv[2]}))' "$PEER_ALIAS" "$SHARED_FOLDER")
             curl -sf -X POST "${LOCAL_URL}/koi-net/vault-sync/configure" \
                 -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") \
                 -H "Content-Type: application/json" \
-                -d "{\"peer\": \"$PEER_ALIAS\", \"shared_folder\": \"$SHARED_FOLDER\"}" \
+                -d "$VAULT_BODY" \
                 && echo "  Vault sync configured." \
                 || echo "  WARNING: Failed to configure vault sync. You can do it manually later."
         else

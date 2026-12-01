@@ -1169,37 +1169,36 @@ async def handshake(request: Request):
             return _protocol_error(409, "STALE_HANDSHAKE",
                                    "Refusing a stale handshake: a newer one was accepted meanwhile")
 
-        # Admission (register entry 26). Every NEW inbound edge is PROPOSED until an operator
-        # approves it (POST /koi-net/edges/approve). Existing edges keep their status: the upsert
-        # below never changes one. No "known" test is involved, so neither a bootstrap row nor
-        # an edge in the other direction can approve one. KOI_NET_DEFER_UNKNOWN_HANDSHAKE=false
-        # restores the old auto-approval of a new inbound edge. A peer we already serve (an
-        # APPROVED edge the other way) gets no exception: serving a peer does not admit it.
-        effective_defer = req.defer_approval or _bool_env("KOI_NET_DEFER_UNKNOWN_HANDSHAKE", True)
-
-        # Create inbound POLL edge (APPROVED by default, PROPOSED when deferred)
-        inbound_status = 'PROPOSED' if effective_defer else 'APPROVED'
+        # The poller applies only what an APPROVED inbound edge declares, so a
+        # handshake must not be able to approve an edge or widen one. Every new
+        # inbound edge starts PROPOSED and is polled only after
+        # POST /koi-net/edges/approve. On an existing edge a handshake touches
+        # updated_at only: status and rid_types stay as the operator set them.
+        # /handshake ignores KOI_NET_DEFER_UNKNOWN_HANDSHAKE and defer_approval.
+        # Negotiation still honours the flag with the membrane off, for our own
+        # proposals once the peer approves them (api/koi_net_negotiation.py). The
+        # old check ran after the node insert above, so every node already counted
+        # as known and an unknown one was APPROVED.
         edge_rid_inbound = f"orn:koi-net.edge:{peer.node_rid}>{_node_profile.node_rid}:poll"
-        await conn.execute(
+        inbound_status = await conn.fetchval(
             """
             INSERT INTO koi_net_edges
                 (edge_rid, source_node, target_node, edge_type, status, rid_types)
-            VALUES ($1, $2, $3, 'POLL', $5, $4)
-            ON CONFLICT (edge_rid) DO UPDATE SET
-                updated_at = NOW(),
-                -- Only a PROPOSED edge takes the peer's provides: an operator's grant on an APPROVED
-                -- edge, and a REVOKED or REJECTED one, keep their rid_types (PR #15's may_update
-                -- CASE rewrote them).
-                rid_types = CASE WHEN $6::boolean AND koi_net_edges.status = 'PROPOSED'
-                                 THEN EXCLUDED.rid_types ELSE koi_net_edges.rid_types END
+            VALUES ($1, $2, $3, 'POLL', 'PROPOSED', $4)
+            ON CONFLICT (edge_rid) DO UPDATE SET updated_at = NOW()
+            RETURNING status
             """,
             edge_rid_inbound,
             peer.node_rid,
             _node_profile.node_rid,
             peer.provides.event if peer.provides else [],
-            inbound_status,
-            may_update,
         )
+        if inbound_status == 'PROPOSED':
+            logger.warning(
+                "Handshake from %s (%s): inbound edge is PROPOSED and is not polled "
+                "until approved via POST /koi-net/edges/approve",
+                peer.node_rid, peer.node_name,
+            )
 
         # Create outbound POLL edge (PROPOSED — peer wants to poll us, requires approval)
         edge_rid_outbound = f"orn:koi-net.edge:{_node_profile.node_rid}>{peer.node_rid}:poll"
@@ -1208,17 +1207,12 @@ async def handshake(request: Request):
             INSERT INTO koi_net_edges
                 (edge_rid, source_node, target_node, edge_type, status, rid_types)
             VALUES ($1, $2, $3, 'POLL', 'PROPOSED', $4)
-            ON CONFLICT (edge_rid) DO UPDATE SET
-                updated_at = NOW(),
-                -- What we serve the peer: an operator-narrowed APPROVED grant keeps its rid_types.
-                rid_types = CASE WHEN $5::boolean AND koi_net_edges.status = 'PROPOSED'
-                                 THEN EXCLUDED.rid_types ELSE koi_net_edges.rid_types END
+            ON CONFLICT (edge_rid) DO UPDATE SET updated_at = NOW()
             """,
             edge_rid_outbound,
             _node_profile.node_rid,
             peer.node_rid,
             _node_profile.provides.event if _node_profile.provides else [],
-            may_update,
         )
 
         # Auto-create alias using full node_name (short aliases are manual)

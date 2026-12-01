@@ -118,19 +118,21 @@ PASS=0
 FAIL=0
 
 # --- Admin token support ---
+# The token reaches curl as a header file (0600, in a private directory), never as an
+# argument: any local user can read a process's arguments. The file is written after the
+# cleanup trap below is set, and the trap removes it.
 CURL_OPTS=(-sf)
-if [[ -n "${KOI_ADMIN_TOKEN:-}" ]]; then
-    CURL_OPTS+=(-H "Authorization: Bearer ${KOI_ADMIN_TOKEN}")
-fi
+AUTH_DIR=""
 
 BASE_URL="$API"
 echo "API: $BASE_URL | database: $(mask_dsn "$DB") | vault: $VAULT_PATH | peer: $PEER_NAME"
 
-# Build peer curl command (used in SSH calls for two-peer mode)
-PEER_CURL="curl -sf"
-if [[ -n "$PEER_KOI_ADMIN_TOKEN" ]]; then
-    PEER_CURL="curl -sf -H 'Authorization: Bearer ${PEER_KOI_ADMIN_TOKEN}'"
-fi
+# Trigger a sync on the peer (two-peer mode). The peer's admin token travels on ssh's
+# stdin, never in a command line (ssh's here or curl's there): the remote bash reads it
+# and hands it to curl as a header read from a file descriptor.
+peer_trigger() {
+    printf '%s\n' "$PEER_KOI_ADMIN_TOKEN" | ssh "$PEER_SSH" "bash -c 'IFS= read -r t || t=; url=http://localhost:${API_PORT}/koi-net/vault-sync/trigger; if [ -n \"\$t\" ]; then exec curl -sf -H @<(printf \"Authorization: Bearer %s\\n\" \"\$t\") -X POST \"\$url\"; else exec curl -sf -X POST \"\$url\"; fi'"
+}
 
 # --- Helpers ---
 step() { echo -e "\n=== $1 ==="; }
@@ -231,6 +233,7 @@ cleanup() {
         pass "smoke test files removed"
     fi
     restore_config_rows
+    [[ -n "$AUTH_DIR" ]] && rm -rf "$AUTH_DIR"
 
     echo ""
     echo "==============================="
@@ -243,6 +246,12 @@ cleanup() {
     live_write_finish
 }
 trap cleanup EXIT
+if [[ -n "${KOI_ADMIN_TOKEN:-}" ]]; then
+    AUTH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/koi-smoke-auth.XXXXXX")
+    chmod 700 "$AUTH_DIR"
+    (umask 077; printf 'Authorization: Bearer %s\n' "$KOI_ADMIN_TOKEN" > "$AUTH_DIR/header")
+    CURL_OPTS+=(-H "@$AUTH_DIR/header")
+fi
 
 # ============================================================
 # Step 0: Preflight
@@ -308,7 +317,7 @@ if [[ -n "$PEER_RID" ]]; then
     if echo "$RID_TYPES" | grep -iq "vault-file"; then
         pass "peer edge includes Vault-file in rid_types"
     else
-        fail "peer edge missing Vault-file — re-run handshake to refresh"
+        fail "peer edge missing Vault-file — a handshake no longer changes rid_types; update the approved edge"
     fi
 fi
 
@@ -389,7 +398,7 @@ if [[ "$MODE" == "two-peer" ]]; then
     step "5. Peer Arrival"
 
     # Trigger peer sync so it polls events immediately rather than waiting for next cycle
-    ssh "$PEER_SSH" "${PEER_CURL} -X POST http://localhost:${API_PORT}/koi-net/vault-sync/trigger" >/dev/null 2>&1 || true
+    peer_trigger >/dev/null 2>&1 || true
 
     PEER_FILE="${PEER_VAULT_PATH}/${SMOKE_FILE}"
     if wait_for "peer file arrival" "ssh \"$PEER_SSH\" 'test -f ${PEER_FILE}'" ; then
@@ -425,7 +434,7 @@ EOF
     if ! curl "${CURL_OPTS[@]}" -X POST "${BASE_URL}/koi-net/vault-sync/trigger" >/dev/null 2>&1; then
         fail "local trigger call failed"; exit 1
     fi
-    if ! ssh "$PEER_SSH" "${PEER_CURL} -X POST http://localhost:${API_PORT}/koi-net/vault-sync/trigger" >/dev/null 2>&1; then
+    if ! peer_trigger >/dev/null 2>&1; then
         fail "peer trigger call failed"; exit 1
     fi
 

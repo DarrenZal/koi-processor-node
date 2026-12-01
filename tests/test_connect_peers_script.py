@@ -19,7 +19,8 @@ def test_parses():
 def test_it_looks_for_and_approves_a_proposed_inbound_edge():
     text = SCRIPT.read_text()
     step = text[text.index("STEP 7b"):text.index("STEP 8")]
-    assert "(os.environ['CP_REMOTE_RID'], os.environ['CP_LOCAL_NODE_RID'])" in step and "status = 'PROPOSED'" in step
+    assert "(os.environ['CP_REMOTE_RID'], os.environ['CP_LOCAL_NODE_RID'])" in step
+    assert '[[ "$INBOUND_STATUS" != "PROPOSED" ]]' in step  # only a PROPOSED edge is offered
     assert "/koi-net/edges/approve" in step and "read -rp" in step
 
 

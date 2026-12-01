@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -39,8 +40,35 @@ from api.koi_protocol import (
 import api.koi_net_floor  # noqa: F401  (Python >= 3.12, before any koi_net import)
 from koi_net.protocol.api.paths import BROADCAST_EVENTS_PATH, POLL_EVENTS_PATH
 from api.koi_net_barred import BARRED_NODE_STATUSES, barred_keys, canonical_key_b64, key_is_barred, node_is_barred
+from api.document_federation import should_dispatch_as_document
+from api.event_queue import event_in_edge_scope, extract_rid_type
 
 logger = logging.getLogger(__name__)
+
+_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+_MAX_SCOPE_LABELS = 20
+
+
+def _scope_label(rid: Any, contents: Any) -> str:
+    """A short log label for a rejected event: the marker and label that decided it, never its content.
+
+    It follows event_in_edge_scope's order. The label comes from the peer, so it is
+    cut to 40 safe characters.
+    """
+    rid_type = str(extract_rid_type(rid) if isinstance(rid, str) else None)
+    if isinstance(contents, dict) and contents.get("_vault_sync"):
+        raw = "vault:" + rid_type
+    elif isinstance(contents, dict) and contents.get("_koi_share"):
+        raw = "share:" + rid_type
+    elif isinstance(contents, dict) and "_koi_domain" in contents:
+        raw = "domain:" + str(contents.get("_koi_domain"))
+    elif isinstance(contents, dict) and isinstance(rid, str) and should_dispatch_as_document(rid, contents):
+        raw = "document:" + rid_type
+    else:
+        raw = "type:" + rid_type
+    return _LABEL_UNSAFE.sub("_", raw)[:40]
 
 # Default polling interval (seconds)
 DEFAULT_POLL_INTERVAL = int(os.getenv("KOI_POLL_INTERVAL", "60"))
@@ -696,6 +724,7 @@ class KOIPoller:
 
         # Process each event
         confirm_batch = []
+        rejected: Dict[str, int] = {}
         for event in events:
             event_id = event.get("event_id")
             rid = event.get("rid")
@@ -704,6 +733,19 @@ class KOIPoller:
             manifest = event.get("manifest")
 
             if not rid:
+                continue
+
+            # Apply only what this edge declares. The provider's own filter is
+            # the peer's code, so it cannot be relied on: a provider that ignores it
+            # would have its undeclared domain events applied here. A rejection is a
+            # final decision, so the event is confirmed and not applied.
+            if not event_in_edge_scope(rid, contents, rid_types):
+                label = _scope_label(rid, contents)
+                if label not in rejected and len(rejected) >= _MAX_SCOPE_LABELS:
+                    label = "other"
+                rejected[label] = rejected.get(label, 0) + 1
+                if event_id:
+                    confirm_batch.append(event_id)
                 continue
 
             try:
@@ -720,6 +762,14 @@ class KOIPoller:
             except Exception as e:
                 logger.warning(f"Failed to process event {rid}: {e}")
                 # Don't confirm — will re-deliver on next poll
+
+        if rejected:
+            logger.warning(
+                "koi_poller.scope_reject source=%s rejected=%d by_type=%s",
+                source_node,
+                sum(rejected.values()),
+                json.dumps(rejected, sort_keys=True),
+            )
 
         # Confirm processed events
         if confirm_batch:

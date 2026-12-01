@@ -101,14 +101,30 @@ async def apply_domain_event(
         return
 
     if event_type == "FORGET":
-        await _handle_forget(conn, domain, rid, payload)
+        await _handle_forget(conn, domain, rid, payload, source_node)
         return
 
     await handler(conn, rid, event_type, payload, source_node)
 
 
-async def _handle_forget(conn, domain: str, rid: str, payload: Dict[str, Any]):
+async def _handle_forget(conn, domain: str, rid: str, payload: Dict[str, Any], source_node: str):
     """Handle FORGET events by deleting the row from the domain table."""
+    if domain == "task":
+        # A peer may delete only a task it sent (see _apply_task).
+        task_key = payload.get("task_key", rid)
+        status = await conn.execute(
+            "DELETE FROM task_registry WHERE task_key = $1 AND metadata->>'koi_origin_node' = $2",
+            task_key, source_node,
+        )
+        if status.endswith(" 0"):
+            logger.warning(
+                "domain.task.refuse_forget key=%r source=%s reason=absent_or_not_from_this_node",
+                str(task_key)[:120], source_node,
+            )
+        else:
+            logger.info("domain.forget domain=task key=%r", str(task_key)[:120])
+        return
+
     table_rid_map = {
         "entity": ("entity_registry", "fuseki_uri"),
         "claim": ("claims", "claim_rid"),
@@ -346,23 +362,29 @@ async def _apply_commitment_pool(conn, rid: str, event_type: str, payload: Dict[
 
 
 async def _apply_task(conn, rid: str, event_type: str, payload: Dict[str, Any], source_node: str):
-    """UPSERT task into task_registry."""
+    """UPSERT task into task_registry, never over a task another node did not send.
+
+    A task this event creates records its sender in metadata.koi_origin_node. An
+    existing row is updated only when that key names this same sender. A task
+    created locally has no such key, so a remote event cannot change it, and a
+    task from one peer cannot be changed by another.
+    """
     task_key = payload.get("task_key", rid)
 
-    await conn.execute("""
+    status = await conn.execute("""
         INSERT INTO task_registry (
             task_key, uuid, title, status, priority,
             due_date, start_date, wait_until, context, effort,
             owner_uri, project_uri, collaborator_uris, blocked_by,
             source_note, source_type, vault_path, tags,
-            validity_start, validity_end
+            validity_start, validity_end, metadata
         ) VALUES (
             $1, $2, $3,
             COALESCE($4, 'inbox'), COALESCE($5, 'medium'),
             $6::date, $7::date, $8::date, $9, $10,
             $11, $12, $13, $14,
             $15, COALESCE($16, 'meeting'), $17, $18,
-            $19, $20
+            $19, $20, jsonb_build_object('koi_origin_node', $21::text)
         )
         ON CONFLICT (task_key) DO UPDATE SET
             uuid = COALESCE(EXCLUDED.uuid, task_registry.uuid),
@@ -390,6 +412,7 @@ async def _apply_task(conn, rid: str, event_type: str, payload: Dict[str, Any], 
             validity_start = COALESCE(EXCLUDED.validity_start, task_registry.validity_start),
             validity_end   = COALESCE(EXCLUDED.validity_end,   task_registry.validity_end),
             updated_at = NOW()
+        WHERE task_registry.metadata->>'koi_origin_node' = $21::text
     """,
         task_key,
         payload.get("uuid"),
@@ -411,9 +434,16 @@ async def _apply_task(conn, rid: str, event_type: str, payload: Dict[str, Any], 
         payload.get("tags", []),
         parse_ts(payload.get("validity_start")),
         parse_ts(payload.get("validity_end")),
+        source_node,
     )
 
-    logger.info(f"domain.task.apply key={task_key}")
+    if status.endswith(" 0"):
+        logger.warning(
+            "domain.task.refuse_overwrite key=%r source=%s reason=not_from_this_node",
+            str(task_key)[:120], source_node,
+        )
+        return
+    logger.info("domain.task.apply key=%r", str(task_key)[:120])
 
 
 # ---------------------------------------------------------------------------

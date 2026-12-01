@@ -139,6 +139,11 @@ def _ungoverned(scan: dict[str, dict]) -> set[str]:
 # describes.
 KNOWN_UNGOVERNED: dict[str, str] = {
     # --- Safe: the endpoint does not persist -------------------------------
+    "tests/test_token_out_of_argv.py": (
+        "Runs koi-sync and smoke-vault-sync.sh against a fake curl (and a fake ssh that "
+        "runs the remote command locally) on a fake PATH. The POSTs it matches go to that "
+        "fake, which records booleans to a temp file; no request leaves the process tree."
+    ),
     "tests/interop/test_gate.py": (
         "Runs only under tests/interop/run_gate.py (tests/interop/conftest.py does not "
         "collect it otherwise). Its writes (vault-sync configure/trigger, edges/approve) go "

@@ -536,3 +536,46 @@ def extract_rid_type(rid: str) -> Optional[str]:
     if not namespace or "." not in namespace:
         return None
     return namespace.rsplit(".", 1)[1].capitalize()
+
+
+def event_in_edge_scope(rid: Any, contents: Any, rid_types: Optional[List[str]]) -> bool:
+    """True when an event falls inside an edge's declared rid_types (receiver side).
+
+    The match is the one EventQueue.poll applies when serving: a domain event (its
+    contents carry `_koi_domain`) matches by its domain name as a pseudo rid-type,
+    any other event by the type segment of its RID (extract_rid_type). Case is
+    ignored.
+
+    It differs from poll() in one way. poll() reads rid_types=None as "no filter".
+    A receiver must not accept everything from a peer whose edge declares nothing,
+    so here None and [] both match nothing. A domain event with an empty domain
+    name and an RID with no parseable type also match nothing.
+
+    The check follows the order in which KOIPoller._process_event dispatches, so
+    the label that is checked is the one that decides the write. A `_vault_sync`
+    event goes to vault sync and nothing else, so it needs a Vault-file RID on an
+    edge that declares Vault-file, and a `_koi_domain` beside it is ignored. A
+    `_koi_share` event is stored by its RID
+    before any domain dispatch, so its RID type must be declared, and so must its
+    domain when it carries one. An event the poller would send to the document
+    handler (api.document_federation.should_dispatch_as_document, which is off
+    unless KOI_FEDERATE_DOCUMENTS is set) needs the edge to declare "document".
+    """
+    if not rid_types:
+        return False
+    declared = {str(rt).lower() for rt in rid_types}
+    rid_type = extract_rid_type(rid)
+    rid_ok = rid_type is not None and rid_type.lower() in declared
+    if not isinstance(contents, dict):
+        return rid_ok
+    if contents.get("_vault_sync"):
+        return rid_ok and rid_type.lower() == "vault-file"
+    if contents.get("_koi_share") and not rid_ok:
+        return False
+    if "_koi_domain" in contents:
+        domain = contents.get("_koi_domain")
+        return bool(domain) and str(domain).lower() in declared
+    from api.document_federation import DOCUMENT_DOMAIN, should_dispatch_as_document
+    if isinstance(rid, str) and should_dispatch_as_document(rid, contents):
+        return DOCUMENT_DOMAIN in declared
+    return rid_ok

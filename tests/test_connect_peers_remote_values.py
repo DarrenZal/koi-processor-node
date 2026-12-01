@@ -91,7 +91,7 @@ def test_quote_breakout_in_node_rid_runs_nothing_and_is_refused(tmp_path):
     rid = f"orn:koi-net.node:x+{HEX16}'), __import__('pathlib').Path(__import__('os').environ['NC_MARK1']).touch(), ('"
     proc, ran, logs = run_script(tmp_path, rid)
     assert ran == [False, False, False], ("code from the node_rid ran", proc.stderr[-400:])
-    assert proc.returncode != 0 and "Refusing" in proc.stderr, (proc.returncode, proc.stderr[-400:])
+    assert proc.returncode != 0 and "refusing" in proc.stderr.lower(), (proc.returncode, proc.stderr[-400:])
     assert "/koi-net/handshake" not in logs["curl"], logs["curl"]
 
 
@@ -99,7 +99,7 @@ def test_command_substitution_in_node_rid_is_refused(tmp_path):
     rid = f"orn:koi-net.node:x+{HEX16}$(touch \"$NC_MARK2\")"
     proc, ran, logs = run_script(tmp_path, rid)
     assert ran == [False, False, False], proc.stderr[-400:]
-    assert proc.returncode != 0 and "Refusing" in proc.stderr, (proc.returncode, proc.stderr[-400:])
+    assert proc.returncode != 0 and "refusing" in proc.stderr.lower(), (proc.returncode, proc.stderr[-400:])
     assert "/koi-net/handshake" not in logs["curl"], logs["curl"]
 
 

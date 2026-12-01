@@ -1,7 +1,10 @@
 """Tests for federation membrane governance policy.
 
 Tests cover:
-- Unknown handshake deferral (KOI_NET_DEFER_UNKNOWN_HANDSHAKE)
+- Unknown handshake deferral (KOI_NET_DEFER_UNKNOWN_HANDSHAKE). /handshake ignores the flag:
+  every new inbound edge starts PROPOSED, which tests/test_handshake_edge_scope.py
+  tests. The koi-net negotiation path still honours it with the membrane off, for our own
+  proposals once the peer approves them.
 - Endpoint gating (KOI_NET_REQUIRE_APPROVED_EDGE_FOR_POLL on all data endpoints)
 - Edge listing authentication
 - Edge rejection workflow
@@ -62,8 +65,8 @@ class TestHandshakeDeferral:
     @pytest.mark.asyncio
     async def test_known_rehandshake_preserves_approved(self, mock_db_pool, env_strict):
         """Known node re-handshake preserves existing APPROVED status."""
-        # The ON CONFLICT clause in handshake only updates updated_at and rid_types,
-        # not status. This is verified by the SQL structure.
+        # The ON CONFLICT clause updates only updated_at, never status or
+        # rid_types. tests/test_handshake_edge_scope.py tests it against a database.
         from api.koi_net_router import _bool_env
         assert _bool_env("KOI_NET_DEFER_UNKNOWN_HANDSHAKE", False) is True
 

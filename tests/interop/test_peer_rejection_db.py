@@ -667,13 +667,13 @@ async def test_r1_outside_the_window_or_missing_after_a_stored_value_is_refused(
     assert r.status_code == 409, r.text
 
 
-# --- a re-handshake changes rid_types only on a PROPOSED edge ----------------------------------
+# --- a re-handshake never changes an edge's rid_types -------------------------------------------
 
 @pytest.mark.parametrize("status", ["APPROVED", "REVOKED", "PROPOSED"])
 async def test_t15_a_signed_re_handshake_keeps_a_granted_edges_rid_types(node, status):
     """T15: an operator narrowed our edge to the peer to {SpecDoc}, and the peer's inbound edge
-    to {orn:koi-net.node}. A signed re-handshake keeps both unless the edge is still PROPOSED,
-    which takes the advertised types as before (the control)."""
+    to {orn:koi-net.node}. A signed re-handshake keeps both, whatever the edge's status: a
+    handshake never changes rid_types, a PROPOSED edge's included."""
     who = _identity("rejection-test-peer")
     node.created.append(who.rid)
     await _active(node, who)
@@ -689,11 +689,7 @@ async def test_t15_a_signed_re_handshake_keeps_a_granted_edges_rid_types(node, s
     async with node.pool.acquire() as conn:
         out_types = await conn.fetchval("SELECT rid_types FROM koi_net_edges WHERE edge_rid = $1", outbound)
         in_types = await conn.fetchval("SELECT rid_types FROM koi_net_edges WHERE edge_rid = $1", inbound)
-    if status == "PROPOSED":
-        assert in_types == ["orn:koi-net.person", "orn:koi-net.node"]  # the peer's provides, as before
-        assert out_types != ["SpecDoc"]  # our provides, as before
-    else:
-        assert (out_types, in_types) == (["SpecDoc"], ["orn:koi-net.node"])
+    assert (out_types, in_types) == (["SpecDoc"], ["orn:koi-net.node"])
 
 
 # --- the freshness decision is atomic ----------------------------------------------------------

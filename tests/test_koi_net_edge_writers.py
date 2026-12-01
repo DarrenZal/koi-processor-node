@@ -3,7 +3,7 @@
 Peer-driven writes used to read a row and then
 wrote it with no status predicate, so an operator's concurrent revoke could be overwritten.
 They now go through three Negotiator methods that re-check the stored state; /handshake's
-two upserts never change status and change rid_types only on a PROPOSED row; the rest
+two upserts never change status or rid_types; the rest
 are operator routes. A new writer anywhere else fails here, so the next one is not fixed one
 call site at a time.
 """
@@ -20,7 +20,7 @@ ALLOWED = Counter({
     ("api/koi_net_negotiation.py", "Negotiator._peer_edge_update"): 1,
     ("api/koi_net_negotiation.py", "Negotiator._peer_edge_insert"): 1,
     ("api/koi_net_negotiation.py", "Negotiator._peer_forget_pair"): 1,  # narrows only, keeps REJECTED
-    # peer-driven, /handshake: status never changes on conflict; rid_types only while PROPOSED
+    # peer-driven, /handshake: on conflict only updated_at changes, never status or rid_types
     ("api/koi_net_router.py", "handshake"): 2,
     # operator routes (admin guard)
     ("api/koi_net_router.py", "approve_edge"): 1,
@@ -72,5 +72,6 @@ def test_the_guarded_writers_carry_their_predicates():
     assert "SET status = 'REVOKED'" in forget and "status NOT IN ('REVOKED', 'REJECTED')" in forget
     for upsert in texts[("api/koi_net_router.py", "handshake")]:
         conflict = upsert.split("ON CONFLICT", 1)[1]
-        assert "status =" not in conflict.replace("koi_net_edges.status = 'PROPOSED'", ""), upsert
-        assert "AND koi_net_edges.status = 'PROPOSED' THEN EXCLUDED.rid_types" in conflict, upsert
+        # On an existing edge a handshake touches updated_at only, never status or rid_types.
+        assert "DO UPDATE SET updated_at = NOW()" in conflict, upsert
+        assert "status =" not in conflict and "rid_types" not in conflict, upsert

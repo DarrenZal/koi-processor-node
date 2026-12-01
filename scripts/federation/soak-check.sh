@@ -39,25 +39,22 @@ fi
 TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 LOCAL_URL="http://localhost:${API_PORT}"
 
+# The token reaches curl through a file descriptor, never its argv.
 local_curl() {
     if [[ -n "$LOCAL_TOKEN" ]]; then
-        curl -sf -H "Authorization: Bearer ${LOCAL_TOKEN}" "$@"
+        curl -sf -H @<(printf 'Authorization: Bearer %s\n' "$LOCAL_TOKEN") "$@"
     else
         curl -sf "$@"
     fi
 }
 
+# The peer's token goes over ssh's stdin, never into a command line here or on the
+# peer: the peer's bash reads it and gives curl the header through a file descriptor.
+# The request body goes the same way, as the second line, so it needs no shell quoting.
 peer_curl() {
     local endpoint="$1"
     local data="${2:-}"
-    local cmd="curl -sf"
-    [[ -n "$PEER_TOKEN" ]] && cmd="$cmd -H 'Authorization: Bearer ${PEER_TOKEN}'"
-    if [[ -n "$data" ]]; then
-        cmd="$cmd -X POST -H 'Content-Type: application/json' -d '${data}' http://localhost:${API_PORT}${endpoint}"
-    else
-        cmd="$cmd http://localhost:${API_PORT}${endpoint}"
-    fi
-    ssh "$PEER_SSH" "$cmd" 2>/dev/null
+    printf '%s\n%s\n' "$PEER_TOKEN" "$data" | ssh "$PEER_SSH" "bash -c 'IFS= read -r t || t=; IFS= read -r d || d=; url=http://localhost:${API_PORT}${endpoint}; if [ -n \"\$d\" ]; then set -- -X POST -H \"Content-Type: application/json\" -d \"\$d\"; else set --; fi; if [ -n \"\$t\" ]; then exec curl -sf -H @<(printf \"Authorization: Bearer %s\\n\" \"\$t\") \"\$@\" \"\$url\"; else exec curl -sf \"\$@\" \"\$url\"; fi'" 2>/dev/null
 }
 
 echo "=== Soak Check: ${TIMESTAMP} ==="

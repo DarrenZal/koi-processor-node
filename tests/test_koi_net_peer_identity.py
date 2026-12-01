@@ -143,11 +143,12 @@ async def test_off_the_membrane_a_new_inbound_edge_is_proposed_too(node, monkeyp
     assert r.json()["edge_status"] == "PROPOSED"
 
 
-async def test_setting_it_false_restores_auto_approval(node, monkeypatch):
+async def test_setting_it_false_no_longer_approves(node, monkeypatch):
+    # /handshake ignores KOI_NET_DEFER_UNKNOWN_HANDSHAKE; a new inbound edge waits for an operator.
     monkeypatch.setenv("KOI_NET_DEFER_UNKNOWN_HANDSHAKE", "false")
     who = node.peer()
     r = await node.client.post("/koi-net/handshake", json=_handshake(who.rid, who.name, public_key=who.pub))
-    assert r.json()["edge_status"] == "APPROVED"
+    assert r.json()["edge_status"] == "PROPOSED"
 
 
 @pytest.mark.parametrize("with_matching_key", [False, True])
@@ -218,16 +219,16 @@ async def test_local_operator_can_update_a_known_peer(node, monkeypatch):
         who.rid, who.name, base_url="http://peer.invalid/operator", events=["person", "vault-file"]))
     assert r.status_code == 200, r.text
     assert (await _row(node, who))["base_url"] == "http://peer.invalid/operator"
-    # The profile changes; an APPROVED edge's grant does not, even from the operator: a handshake
-    # changes rid_types only on a PROPOSED edge, so an operator-narrowed grant survives (changed
-    # deliberately from PR #15's expectation, which rewrote the granted types). The PROPOSED case:
+    # The profile changes; an edge's grant does not, even from the operator: a handshake
+    # never changes rid_types (changed deliberately from PR #15's expectation, which rewrote the
+    # granted types). A PROPOSED edge keeps its types too:
     assert (await _edge(node, who.rid, node.me.rid))["rid_types"] == ["person"]
     other = node.peer("identity-test-proposed")
     await _seed_known_peer(node, other, status="PROPOSED")
     r = await node.operator.post("/koi-net/handshake", headers={"Authorization": f"Bearer {ADMIN}"}, json=_handshake(
         other.rid, other.name, base_url="http://peer.invalid/operator", events=["person", "vault-file"]))
     assert r.status_code == 200, r.text
-    assert (await _edge(node, other.rid, node.me.rid))["rid_types"] == ["person", "vault-file"]
+    assert (await _edge(node, other.rid, node.me.rid))["rid_types"] == ["person"]
 
 
 async def test_the_operator_path_without_a_configured_token_is_refused_and_writes_nothing(node):
@@ -319,12 +320,14 @@ async def _seed_directory_entity(node):
 
 
 async def test_fetch_routes_require_the_edge_that_serves_the_caller(node, monkeypatch):
-    # Admission off, so the caller's own edge (caller -> us) is APPROVED and only the edge we
-    # serve it on decides.
-    monkeypatch.setenv("KOI_NET_DEFER_UNKNOWN_HANDSHAKE", "false")
+    # The caller's own edge (caller -> us) is APPROVED, so only the edge we serve it on decides.
+    # A handshake never approves an edge, so the operator's approval is a direct write.
     koi_rid = await _seed_directory_entity(node)
     who = node.peer()
     await node.client.post("/koi-net/handshake", json=_handshake(who.rid, who.name, public_key=who.pub))
+    async with node.pool.acquire() as conn:
+        await conn.execute("UPDATE koi_net_edges SET status = 'APPROVED' WHERE source_node = $1 AND target_node = $2",
+                           who.rid, node.me.rid)
     assert (await _edge(node, who.rid, node.me.rid))["status"] == "APPROVED"
     assert (await _edge(node, node.me.rid, who.rid))["status"] == "PROPOSED"
     envelope = sign_envelope({"type": "fetch_rids"}, who.rid, node.me.rid, who.key)

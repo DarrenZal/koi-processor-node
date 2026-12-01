@@ -172,8 +172,9 @@ def test_issue2_revoked_edge_stays_revoked_and_is_reported_as_stored(env, pg):
     assert body(r).get("edge_status") == "REVOKED", r.text
 
 
-def test_issue2_operator_can_turn_admission_off(env, pg):
-    """Control: KOI_NET_DEFER_UNKNOWN_HANDSHAKE=false restores the old auto-approval of a new inbound edge."""
+def test_issue2_the_deferral_flag_cannot_turn_admission_off(env, pg):
+    """KOI_NET_DEFER_UNKNOWN_HANDSHAKE=false does not approve a new inbound edge in
+    /handshake: it stays PROPOSED until an operator approves it."""
     env.setenv("KOI_NET_DEFER_UNKNOWN_HANDSHAKE", "false")
     peer = Peer("opt-out-peer")
 
@@ -182,7 +183,7 @@ def test_issue2_operator_can_turn_admission_off(env, pg):
         async with pool.acquire() as conn:
             return r, await edge_status(conn, peer.rid, OWN)
     r, stored = run(pg, scenario)
-    assert r.status_code == 200 and stored == "APPROVED", (r.status_code, stored)
+    assert r.status_code == 200 and stored == "PROPOSED", (r.status_code, stored)
 
 
 # ------------------------------------------------------------------ issue 3A: poll identity

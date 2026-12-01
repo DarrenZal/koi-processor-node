@@ -823,13 +823,19 @@ The fix must cover all of these.
     against an operator's revoke, and two writers revived revoked edges (T12-T14). The rest
     are `/handshake`'s two upserts and the operator routes. `tests/test_koi_net_edge_writers.py`
     fails on any other writer under `api/`.
-  - `/handshake`'s upserts never change an edge's status, and change its `rid_types` only
-    while it is `PROPOSED`. So an operator's narrowed grant on an `APPROVED` edge, and a
-    `REVOKED` or `REJECTED` edge's types, survive the peer's next signed re-handshake (PR #15's
-    `may_update` rule rewrote them). This holds for the operator's own handshake too.
-  - Opt-outs. `KOI_NET_DEFER_UNKNOWN_HANDSHAKE=false` restores the auto-approval of a new
-    handshake edge, and with the membrane off, of our proposals once the peer approves them.
-    With the membrane on, our proposals still wait for an operator.
+  - `/handshake`'s upserts never change an existing edge's status or `rid_types`. A new
+    inbound edge starts `PROPOSED` with the types the peer declared, and approval keeps them.
+    So an operator's narrowed grant, and a `REVOKED` or `REJECTED` edge's types, survive the
+    peer's next signed re-handshake (PR #15's `may_update` rule rewrote them). This holds for
+    the operator's own handshake too. A peer that later declares more types gets them only
+    when an operator updates the edge. Our poller applies only what an `APPROVED` inbound
+    edge declares (the receiver scope, entry 27).
+  - Opt-outs. In `/handshake`, `KOI_NET_DEFER_UNKNOWN_HANDSHAKE` and `defer_approval` no
+    longer change anything: a new inbound edge always waits for an operator. In the
+    koi-net negotiation path, `KOI_NET_DEFER_UNKNOWN_HANDSHAKE=false` with the membrane off
+    still restores the auto-approval of our proposals once the peer approves them. It never
+    approves an edge a peer proposes. With the membrane on, our proposals still wait for an
+    operator.
     `KOI_NET_AUTO_APPROVE_EDGES=true` (default false) approves subscriptions a peer
     negotiates to us. It is a separate setting, unchanged here.
   - A peer we already serve (an `APPROVED` edge the other way) gets no exception: serving a

@@ -401,8 +401,16 @@ set -euo pipefail
 STATE_DIR="@@STATE_DIR@@"
 KOI_PORT="@@KOI_PORT@@"
 TOKEN=$(cat "$STATE_DIR/admin_token" 2>/dev/null || echo "")
-AUTH=""
-[[ -n "$TOKEN" ]] && AUTH="-H \"Authorization: Bearer $TOKEN\""
+
+# The admin token reaches curl as a header read from a file descriptor, never as an
+# argument: any local user can read a process's arguments.
+koi_curl() {
+    if [[ -n "$TOKEN" ]]; then
+        curl -sf -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") "$@"
+    else
+        curl -sf "$@"
+    fi
+}
 
 usage() {
     echo "Usage: koi-sync [command]"
@@ -421,10 +429,10 @@ usage() {
 
 case "${1:-sync}" in
     status)
-        eval curl -sf $AUTH "http://127.0.0.1:${KOI_PORT}/koi-net/vault-sync/status" | python3 -m json.tool
+        koi_curl "http://127.0.0.1:${KOI_PORT}/koi-net/vault-sync/status" | python3 -m json.tool
         ;;
     sync)
-        eval curl -sf -X POST $AUTH "http://127.0.0.1:${KOI_PORT}/koi-net/vault-sync/trigger" | python3 -m json.tool
+        koi_curl -X POST "http://127.0.0.1:${KOI_PORT}/koi-net/vault-sync/trigger" | python3 -m json.tool
         ;;
     start)
         "$STATE_DIR/start.sh"
