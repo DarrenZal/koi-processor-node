@@ -17,9 +17,17 @@ from urllib.parse import urlparse
 from datetime import datetime, timezone
 
 import asyncio
+import contextlib
 
 import aiohttp
 from bs4 import BeautifulSoup
+
+from api.public_net import (
+    PublicOnlyProxy,
+    is_public_address,
+    public_only_connector,
+    public_requests_session,
+)
 
 # Trafilatura — high-quality content extraction (optional but preferred)
 try:
@@ -101,17 +109,24 @@ class URLValidator:
 
         # Block private/reserved IPs
         try:
-            ip = ipaddress.ip_address(hostname)
-            if not ip.is_global or ip.is_multicast:
-                raise URLValidationError(f"Blocked private IP: {hostname}")
+            ipaddress.ip_address(hostname)
+            is_literal = True
         except ValueError:
-            # Not an IP literal — resolve and check
+            is_literal = False
+        if is_literal:
+            if not is_public_address(hostname):
+                raise URLValidationError(f"Blocked private IP: {hostname}")
+        else:
+            # Not an IP literal — resolve and check. This early check gives a clear
+            # error. The binding check happens when the fetch connects: every client
+            # in this module looks the name up again at that point through
+            # api.public_net and connects only to the addresses it checked, so a name
+            # that answers differently the second time is still refused.
             try:
                 resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
                 for family, _, _, _, sockaddr in resolved:
                     addr = sockaddr[0]
-                    ip = ipaddress.ip_address(addr)
-                    if not ip.is_global or ip.is_multicast:
+                    if not is_public_address(addr):
                         raise URLValidationError(
                             f"DNS rebinding: {hostname} resolves to private IP {addr}"
                         )
@@ -466,8 +481,9 @@ def _resolve_substack_unified_sync(url: str) -> Optional[str]:
     post_id = int(post_id_str)
     pub_base = f"https://{handle}.substack.com"
 
+    _req = None
     try:
-        import requests as _req
+        _req = public_requests_session()
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
@@ -532,6 +548,9 @@ def _resolve_substack_unified_sync(url: str) -> Optional[str]:
     except Exception as e:
         logger.warning(f"Substack resolver failed for {url}: {e}")
         return None
+    finally:
+        if _req is not None:
+            _req.close()
 
 
 async def _resolve_substack_unified(url: str) -> Optional[str]:
@@ -559,16 +578,17 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
         logger.warning("Scrapling not installed, cannot bypass anti-bot protection")
         return None
 
-    def _fetch_sync():
+    def _fetch_sync(proxy_url):
         kwargs = {
             "headless": True,
             "network_idle": True,
             "block_images": True,
             "solve_cloudflare": True,
             "timeout": SCRAPLING_TIMEOUT * 1000,  # ms
+            # WebRTC can send UDP to any address, outside the proxy.
+            "block_webrtc": True,
+            "proxy": proxy_url,
         }
-        if _PROXY_URL:
-            kwargs["proxy"] = _PROXY_URL
 
         try:
             page = StealthyFetcher.fetch(url, **kwargs)
@@ -580,11 +600,20 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
             logger.warning(f"Scrapling fetch failed for {url}: {e}")
             return None
 
+    # The browser reaches the network only through a proxy. With no operator proxy
+    # configured, that is PublicOnlyProxy, which looks each host up when it connects
+    # and connects only to checked public addresses (redirects and subresources
+    # included). An operator proxy (SCRAPING_PROXY_URL) makes those connections itself.
     try:
-        html = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, _fetch_sync),
-            timeout=SCRAPLING_TIMEOUT,
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            if _PROXY_URL:
+                proxy_url = _PROXY_URL
+            else:
+                proxy_url = (await stack.enter_async_context(PublicOnlyProxy())).url
+            html = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, _fetch_sync, proxy_url),
+                timeout=SCRAPLING_TIMEOUT,
+            )
         if html:
             logger.info(f"Scrapling (Camoufox) rendered {len(html)} chars for {url}")
         return html
@@ -713,16 +742,36 @@ async def fetch_html_with_playwright(url: str, proxy: Optional[str] = None) -> O
         logger.warning("Playwright not installed, cannot render JS pages")
         return None
 
+    async with contextlib.AsyncExitStack() as stack:
+        # Chromium reaches the network only through a proxy. With no proxy passed,
+        # that is PublicOnlyProxy, which looks each host up when it connects and
+        # connects only to checked public addresses, so a name cannot pass the route
+        # gate below with one address and be fetched from another. Playwright also
+        # sends loopback traffic through it, because no bypass list is set.
+        if not proxy:
+            try:
+                proxy = (await stack.enter_async_context(PublicOnlyProxy())).url
+            except Exception as e:
+                logger.warning(f"Playwright: could not start the checked proxy: {e}")
+                return None
+        return await _render_with_playwright(url, proxy)
+
+
+async def _render_with_playwright(url: str, proxy: str) -> Optional[str]:
+    """Render ``url`` in headless Chromium whose traffic all goes through ``proxy``."""
     pw = None
     browser = None
     try:
         pw = await async_playwright().start()
         launch_kwargs = {
             "headless": True,
-            "args": ["--no-sandbox", "--disable-setuid-sandbox"],
+            "args": [
+                "--no-sandbox", "--disable-setuid-sandbox",
+                # WebRTC can send UDP to any address, outside the proxy.
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
+            "proxy": {"server": proxy},
         }
-        if proxy:
-            launch_kwargs["proxy"] = {"server": proxy}
         browser = await pw.chromium.launch(**launch_kwargs)
         context = await browser.new_context(
             viewport={"width": 1920, "height": 1080},
@@ -732,6 +781,8 @@ async def fetch_html_with_playwright(url: str, proxy: Optional[str] = None) -> O
         # SSRF gate: validate every URL the browser is about to request BEFORE
         # the browser opens a socket. URLValidator blocks loopback, RFC1918,
         # metadata, and link-local hosts; a blocked hop is aborted, not fetched.
+        # This is an early refusal with a clear log line. The connection itself is
+        # checked again by the proxy (see fetch_html_with_playwright).
         async def _ssrf_route_gate(route, request):
             try:
                 URLValidator().validate(request.url)
@@ -885,9 +936,13 @@ def _fetch_html_requests_sync(url: str) -> tuple[Optional[str], int]:
     Redirects are NOT followed automatically. We read each 3xx Location, validate
     it via URLValidator before issuing the next request, and bail on any failed
     hop — so a redirector cannot coerce us into connecting to a private IP.
+    The session connects only to addresses it checked when connecting
+    (api.public_net), so a hostname cannot pass validation with one address and
+    connect to another.
     """
+    session = None
     try:
-        import requests as _requests
+        session = public_requests_session()
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
@@ -901,7 +956,7 @@ def _fetch_html_requests_sync(url: str) -> tuple[Optional[str], int]:
         }
         current = url
         for _ in range(MAX_REDIRECT_HOPS + 1):
-            resp = _requests.get(
+            resp = session.get(
                 current, headers=headers, timeout=FETCH_TIMEOUT, allow_redirects=False
             )
             if 300 <= resp.status_code < 400:
@@ -923,6 +978,9 @@ def _fetch_html_requests_sync(url: str) -> tuple[Optional[str], int]:
     except Exception as e:
         logger.warning(f"requests fallback failed for {url}: {e}")
         return None, 0
+    finally:
+        if session is not None:
+            session.close()
 
 
 async def _fetch_html_aiohttp(url: str) -> tuple[Optional[str], int]:
@@ -930,7 +988,10 @@ async def _fetch_html_aiohttp(url: str) -> tuple[Optional[str], int]:
 
     Redirects are NOT auto-followed. We read each 3xx Location, run it through
     URLValidator, then manually issue the follow-up — so a 302 to a private IP
-    can never be silently fetched before we see it.
+    can never be silently fetched before we see it. The connector looks each
+    hostname up when it connects and connects only to checked public addresses
+    (api.public_net), so a name cannot pass validation with one address and
+    connect to another.
     """
     try:
         timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
@@ -945,7 +1006,9 @@ async def _fetch_html_aiohttp(url: str) -> tuple[Optional[str], int]:
             "Sec-Fetch-Site": "none",
             "Sec-Fetch-Dest": "document",
         }
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout, connector=public_only_connector()
+        ) as session:
             current = url
             for _ in range(MAX_REDIRECT_HOPS + 1):
                 async with session.get(

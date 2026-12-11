@@ -415,8 +415,113 @@ async def test_schema_1_reversals_are_still_accepted(conn):
     """Bumping REVERSAL_SCHEMA must not orphan the 57 captures written 2026-09-02."""
     from api.merge_reversal import REVERSAL_SCHEMA, _SUPPORTED_SCHEMAS
 
-    assert REVERSAL_SCHEMA == 2
-    assert 1 in _SUPPORTED_SCHEMAS, (
-        "schema 1 dropped: every merge captured on 2026-09-02 would become "
+    assert REVERSAL_SCHEMA == 3
+    assert 1 in _SUPPORTED_SCHEMAS and 2 in _SUPPORTED_SCHEMAS, (
+        "schema 1 or 2 dropped: every merge captured before the bump would become "
         "un-undoable, which is the opposite of what widening the capture is for"
     )
+
+
+# ---------------------------------------------------------------------------
+# Rows the merge deletes (issue #13)
+#
+# The route-level round trips are in tests/test_entity_merge_route.py,
+# including relationships between the loser and the survivor. What is left here
+# is the post-rewire self-loop DELETE, which the migrated schema cannot reach:
+# its CHECK (subject_uri <> object_uri) means neither entity can hold a
+# self-loop before the merge. Deployments whose entity_relationships lacks that
+# CHECK (tables created by other code, e.g. tests/test_entity_retype.py's
+# schema) do reach it. The CHECK is dropped inside the test's own transaction,
+# which rolls back, so this goes through the route's _do_merge, not the route.
+# ---------------------------------------------------------------------------
+
+def _do_merge_fn():
+    """The real nested _do_merge the /merge route calls, via its closure."""
+    from api.routers.admin_router import create_router
+
+    for route in create_router(None).routes:
+        if getattr(route, "path", "") == "/merge":
+            fn = route.endpoint
+            free = dict(zip(fn.__code__.co_freevars,
+                            [c.cell_contents for c in (fn.__closure__ or ())]))
+            assert "_do_merge" in free, f"closure has {sorted(free)}"
+            return free["_do_merge"]
+    raise AssertionError("/merge route not found — the wiring changed")
+
+
+async def _merge_as_the_route_does(conn, survivor, loser):
+    from api.merge_reversal import MergeDeletions, record_merge_deletions
+
+    reversal = await capture_reversal(conn, loser=loser, survivor=survivor)
+    deleted = MergeDeletions()
+    rewired = await _do_merge_fn()(conn, survivor, loser, "test", deleted)
+    record_merge_deletions(reversal, deleted)
+    return await _log(conn, survivor, loser, rewired, reversal), rewired
+
+
+async def _drop_self_loop_check(conn):
+    names = await conn.fetch(
+        "SELECT conname FROM pg_constraint WHERE conrelid = 'entity_relationships'::regclass "
+        "AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%subject_uri <> object_uri%'")
+    for r in names:
+        await conn.execute(f'ALTER TABLE entity_relationships DROP CONSTRAINT "{r["conname"]}"')
+
+
+async def _rels(conn, *uris):
+    rows = await conn.fetch(
+        "SELECT to_jsonb(t)::text AS r FROM entity_relationships t "
+        "WHERE subject_uri = ANY($1) OR object_uri = ANY($1) ORDER BY id", list(uris))
+    return [json.loads(r["r"]) for r in rows]
+
+
+async def test_self_loops_on_a_schema_without_the_check_are_restored(conn):
+    """The self-loop DELETE removes the survivor's own self-loops and the loser's, rewired.
+
+    Both are unreachable under the migrated schema's CHECK, so this is the only
+    test of that DELETE and of the capture's survivor->survivor snapshot.
+    """
+    await _drop_self_loop_check(conn)
+    C = "orn:personal-koi.entity:concept-unmerge-test-gamma-cccccccccccc"
+    await _mk(conn, A, "Unmerge Test Alpha", [])
+    await _mk(conn, B, "Unmerge Test Beta", [])
+    await _mk(conn, C, "Unmerge Test Gamma", [])
+    await conn.execute(
+        "INSERT INTO entity_relationships (subject_uri, predicate, object_uri) "
+        "VALUES ($1, 'related_to', $1), ($2, 'knows', $2), ($2, 'knows', $3)", A, B, C)
+    before = await _rels(conn, A, B, C)
+
+    mid, rewired = await _merge_as_the_route_does(conn, survivor=A, loser=B)
+    assert rewired["entity_relationships"]["self_loops_deleted"] == 2
+    assert not await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM entity_relationships "
+        "WHERE subject_uri = $1 AND object_uri = $1)", A)
+
+    result = await unmerge(conn, mid)
+    assert result["complete"] is True, result
+    assert await _rels(conn, A, B, C) == before, "a self-loop came back wrong or not at all"
+
+
+async def test_every_merge_call_site_records_its_deletions():
+    """Each _do_merge call must sit between a capture_reversal and a record_merge_deletions.
+
+    A call site that skipped record_merge_deletions would persist the pre-merge
+    snapshot and an empty deletions list, and its merges could not be fully undone.
+    """
+    import ast
+    from pathlib import Path
+
+    import api.routers.admin_router as mod
+
+    tree = ast.parse(Path(mod.__file__).read_text())
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
+            if name in ("capture_reversal", "_do_merge", "record_merge_deletions"):
+                calls.append((node.lineno, name))
+    calls.sort()
+    names = [n for _, n in calls]
+    assert names.count("_do_merge") >= 1
+    assert names == ["capture_reversal", "_do_merge", "record_merge_deletions"] * (
+        names.count("_do_merge")), calls

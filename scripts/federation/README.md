@@ -247,7 +247,7 @@ Mutation endpoints (`/register-entity`, `/tasks/ingest`, `/claims`, etc.) emit F
 
 - `api/federation_events.py` — Producer: `FederationEvents.emit()` queues domain events
 - `api/domain_event_handlers.py` — Consumer: UPSERT handlers for each domain type
-- `api/event_queue.py` — `_koi_domain` events bypass `rid_types` filter (always delivered)
+- `api/event_queue.py` — scopes every event by the edge's `rid_types`, domain events by their domain name: `edge_admits` when serving a poll, `event_in_edge_scope` for what our poller applies
 - `tests/test_federation_bridge.py` — 29 automated tests
 
 ### Event format

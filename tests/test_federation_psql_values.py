@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import koi_test_targets as targets
+
 REPO = Path(__file__).resolve().parents[1]
 FED = REPO / "scripts" / "federation"
 LIB = FED / "lib.sh"
@@ -156,7 +158,7 @@ def offenders(src: str) -> tuple[list, int, int]:
 
 
 SCANNER_FIXTURE = r'''
-a=$(psql -d personal_koi -Atc "SELECT 1 FROM t WHERE x = '$A'")
+a=$(psql -d db -Atc "SELECT 1 FROM t WHERE x = '$A'")
 run_or_print "sudo -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='${B}'\" | grep -q 1"
 psql "$URL" -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1
 n=$(psql -tAq "$DB" -v ON_ERROR_STOP=1 -c "
@@ -288,7 +290,7 @@ def test_compute_sas_takes_the_peer_id_as_a_psql_variable(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert re.search(r"SAS:  \d{6}", r.stdout)
     [call] = psql
-    assert call["argv"] == ["-d", "personal_koi", "-At", "-v", f"id={HOSTILE_ID}", "-v", "ON_ERROR_STOP=1"]
+    assert call["argv"] == ["-d", targets.LIVE_DATABASE, "-At", "-v", f"id={HOSTILE_ID}", "-v", "ON_ERROR_STOP=1"]
     assert HOSTILE_ID not in call["stdin"] and call["stdin"].count(":'id'") == 4
 
 
@@ -374,7 +376,7 @@ def _admin_profile(tmp_path, node_rid):
     src = BOOTSTRAP.read_text()
     block = src[src.index("    # Get admin's profile\n"):src.index("    # Get local profile\n")]
     script = tmp_path / "admin_profile.sh"
-    script.write_text(f'source "{LIB}"\nINVITE_ADMIN_BASE_URL=http://10.100.0.1:8351\n{block}echo "REACHED $ADMIN_NODE_RID"\n')
+    script.write_text(f'source "{LIB}"\nINVITE_ADMIN_BASE_URL=http://192.0.2.1:8000\n{block}echo "REACHED $ADMIN_NODE_RID"\n')
     health = json.dumps({"node": {"node_rid": node_rid, "public_key": P256_KEY}})
     env = _env(tmp_path, {"curl": CURL}, STUB_HEALTH=health)
     return subprocess.run(["bash", str(script)], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,

@@ -12,6 +12,21 @@ Hence capture_reversal() runs INSIDE the merge transaction, before any rewiring.
 If the capture fails, the merge fails with it: a merge that cannot be undone
 should not silently proceed as one that can.
 
+ROWS THE MERGE DELETES
+----------------------
+Row ids are enough to repoint a row that survives the merge, but the merge also
+DELETES rows: relationships that collide with one the survivor already has,
+self-loops, and the loser's document links where the survivor is linked to the
+same document (after adding the loser's mention_count to the survivor's link).
+An id cannot bring a deleted row back. So capture_reversal() also snapshots the
+full row of everything those steps could delete, _do_merge reports which ids it
+actually deleted and which counts it folded (MergeDeletions), and
+record_merge_deletions() keeps only those rows in reversal["deletions"] and the
+folds in reversal["folded_counts"]. unmerge() re-inserts the rows with their
+original ids and subtracts the folded counts. Reversals written before schema 3
+captured none of this, so unmerge() refuses them when the merge log shows the
+merge deleted or folded anything, unless the caller passes allow_incomplete.
+
 WHAT THE 262 PRE-118 MERGES GET
 --------------------------------
 Nothing. They are irreversible and unmerge() refuses them by design. A
@@ -24,21 +39,58 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-REVERSAL_SCHEMA = 2
+REVERSAL_SCHEMA = 3
 
 # Schema 1 = merge-only capture (the 57 rows written 2026-09-02).
 # Schema 2 adds the optional "retype" block: /entities/retype performs a merge
 # whose survivor may not have existed beforehand, so an undo has to do more than
 # repoint rows back -- see _apply_retype_reversal.
+# Schema 3 fills "deletions" with the full rows the merge deleted and adds
+# "folded_counts", the mention counts it added to survivor document links.
 #
-# Both are still applied. Bumping REVERSAL_SCHEMA alone would have made unmerge()
+# All are still applied. Bumping REVERSAL_SCHEMA alone would have made unmerge()
 # refuse every one of the 57 existing captures, turning a widening change into a
-# silent loss of the reversibility it was meant to extend.
-_SUPPORTED_SCHEMAS = (1, 2)
+# silent loss of the reversibility it was meant to extend. A schema 1 or 2
+# reversal whose merge deleted or folded rows is refused unless the caller passes
+# allow_incomplete, because those rows were never captured.
+_SUPPORTED_SCHEMAS = (1, 2, 3)
+
+# Tables whose rows _do_merge DELETES (dedupe and self-loop steps), with the URI
+# columns that select the rows it could delete. Must match _do_merge steps 1-3.
+_DELETION_TABLES: Dict[str, tuple] = {
+    "entity_relationships": ("subject_uri", "object_uri"),
+    "document_entity_links": ("entity_uri",),
+    "pending_relationships": ("subject_uri", "object_uri"),
+}
+
+# The in-memory snapshot capture_reversal() takes of every row the merge could
+# delete. record_merge_deletions() removes it; it is never persisted.
+PRE_IMAGES_KEY = "_pre_images"
+
+
+@dataclass
+class MergeDeletions:
+    """What one _do_merge call deleted and folded. Passed to record_merge_deletions().
+
+    ids:    table -> ids (as text) of the rows the merge deleted.
+    folded: [{"id": <survivor document link id as text>, "count": <loser's
+            mention_count added to it>}].
+
+    Kept out of the `rewired` dict on purpose: entity_merge_log.rewired holds
+    counts only.
+    """
+
+    ids: Dict[str, List[str]] = field(default_factory=dict)
+    folded: List[Dict[str, Any]] = field(default_factory=list)
+
+    def add(self, table: str, ids: List[str]) -> int:
+        self.ids.setdefault(table, []).extend(ids)
+        return len(ids)
 
 # The set of columns a merge repoints is DERIVED from the merge's own list, not
 # restated here. An earlier version of this module duplicated a partial copy (17
@@ -55,6 +107,26 @@ def _n(result: Optional[str]) -> int:
         return int(result.split()[-1]) if result else 0
     except (ValueError, IndexError, AttributeError):
         return 0
+
+
+async def _table_columns(conn, table: str) -> Dict[str, tuple]:
+    """Columns of `table` as resolved on this connection's search_path.
+
+    name -> (attidentity, attgenerated). Empty when the table does not exist:
+    to_regclass returns NULL rather than raising, so this never aborts the
+    enclosing transaction.
+    """
+    rows = await conn.fetch(
+        "SELECT attname, attidentity::text AS ident, attgenerated::text AS gen "
+        "FROM pg_attribute WHERE attrelid = to_regclass($1) "
+        "AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+        table,
+    )
+    return {r["attname"]: (r["ident"], r["gen"]) for r in rows}
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _ref_cols() -> List[tuple]:
@@ -180,6 +252,35 @@ async def capture_reversal(conn, loser: str, survivor: str) -> Dict[str, Any]:
         if rows:
             refs[f"{table}.{col}"] = [r["id"] for r in rows]
 
+    # Full rows of everything the merge's dedupe and self-loop steps could
+    # DELETE, taken before any rewiring. RETURNING on those DELETEs is not a
+    # substitute: by the time a later step deletes a row, an earlier step may
+    # already have rewired it, so RETURNING would give post-rewire content.
+    # The self-loop step deletes every survivor->survivor row, including ones
+    # the survivor held before the merge, so those are snapshotted too.
+    # record_merge_deletions() keeps the rows that were actually deleted and
+    # drops this snapshot.
+    pre_images: Dict[str, Dict[str, Any]] = {}
+    for table, cols in _DELETION_TABLES.items():
+        present = await _table_columns(conn, table)
+        if not all(c in present for c in ("id",) + cols):
+            continue
+        if len(cols) == 2:
+            rows = await conn.fetch(
+                f"SELECT id::text AS id, to_jsonb(t)::text AS row FROM {table} t "  # noqa: S608
+                "WHERE subject_uri = $1 OR object_uri = $1 "
+                "OR (subject_uri = $2 AND object_uri = $2)",
+                loser, survivor,
+            )
+        else:
+            rows = await conn.fetch(
+                f"SELECT id::text AS id, to_jsonb(t)::text AS row FROM {table} t "  # noqa: S608
+                "WHERE entity_uri = $1",
+                loser,
+            )
+        if rows:
+            pre_images[table] = {r["id"]: json.loads(r["row"]) for r in rows}
+
     surv = await conn.fetchrow(
         "SELECT COALESCE(aliases,'{}') AS aliases FROM entity_registry WHERE fuseki_uri=$1",
         survivor,
@@ -221,17 +322,143 @@ async def capture_reversal(conn, loser: str, survivor: str) -> Dict[str, Any]:
             # Rows in tables with no `id` primary key. Empty => nothing at risk.
             "rows_in_tables_without_pk": no_pk,
         },
-        "deletions": {},  # merge dedupe/self-loop deletions; see unmerge()
+        # Filled by record_merge_deletions() after _do_merge: the full rows the
+        # merge deleted ({table: [row, ...]}) and the mention counts it folded
+        # into survivor document links. unmerge() restores both.
+        "deletions": {},
+        "folded_counts": [],
+        PRE_IMAGES_KEY: pre_images,
     }
 
 
-async def unmerge(conn, merge_log_id: int, unmerged_by: str = "operator") -> Dict[str, Any]:
+def record_merge_deletions(reversal: Dict[str, Any], deleted: MergeDeletions) -> None:
+    """Move what the merge actually deleted and folded into the reversal.
+
+    Call right after _do_merge, at every site that pairs it with
+    capture_reversal(). Keeps the snapshotted rows whose ids the merge deleted,
+    records the folded counts, and removes the snapshot so it is never
+    persisted. A deleted id with no snapshotted row is left out of
+    "deletions"; unmerge() then finds fewer captured rows than the merge log
+    counts and treats the reversal as incomplete.
+    """
+    pre = reversal.pop(PRE_IMAGES_KEY, None) or {}
+    deletions: Dict[str, List[Dict[str, Any]]] = {}
+    for table, ids in deleted.ids.items():
+        rows = [pre.get(table, {}).get(i) for i in ids]
+        rows = [r for r in rows if r is not None]
+        if rows:
+            deletions[table] = rows
+    reversal["deletions"] = deletions
+    reversal["folded_counts"] = [
+        {"id": str(f["id"]), "count": int(f["count"])} for f in deleted.folded
+    ]
+
+
+def _merge_deletion_counts(rewired: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
+    """Rows deleted and counts folded, per table, from entity_merge_log.rewired."""
+    def _get(table: str, *keys: str) -> int:
+        block = rewired.get(table)
+        if not isinstance(block, dict):
+            return 0
+        return sum(int(block.get(k) or 0) for k in keys)
+
+    return {
+        "entity_relationships": {"deleted": _get(
+            "entity_relationships", "subject_deduped", "object_deduped", "self_loops_deleted")},
+        "document_entity_links": {"deleted": _get("document_entity_links", "deduped"),
+                                  "folded": _get("document_entity_links", "merged")},
+        "pending_relationships": {"deleted": _get(
+            "pending_relationships", "subject_deduped", "object_deduped", "self_loops_deleted")},
+    }
+
+
+def _uncaptured(rewired: Dict[str, Any], rev: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
+    """Deletions and folds the merge log counts but the reversal does not hold."""
+    deletions = rev.get("deletions") or {}
+    folds = rev.get("folded_counts") or []
+    out: Dict[str, Dict[str, int]] = {}
+    for table, counts in _merge_deletion_counts(rewired).items():
+        gap: Dict[str, int] = {}
+        missing = counts["deleted"] - len(deletions.get(table) or [])
+        if missing > 0:
+            gap["uncaptured_deletions"] = missing
+        if "folded" in counts:
+            missing = counts["folded"] - len(folds)
+            if missing > 0:
+                gap["uncaptured_folds"] = missing
+        if gap:
+            out[table] = gap
+    return out
+
+
+def _describe_uncaptured(uncaptured: Dict[str, Dict[str, int]]) -> str:
+    parts = []
+    for table, gap in uncaptured.items():
+        what = []
+        if gap.get("uncaptured_deletions"):
+            what.append(f"{gap['uncaptured_deletions']} deleted row(s)")
+        if gap.get("uncaptured_folds"):
+            what.append(f"{gap['uncaptured_folds']} mention count(s) folded into "
+                        f"survivor links")
+        parts.append(f"{table}: {' and '.join(what)}")
+    return "; ".join(parts)
+
+
+async def _reinsert(conn, table: str, row: Dict[str, Any],
+                    cols_now: Dict[str, tuple]) -> Optional[str]:
+    """Re-insert one deleted row with its original id. None on success, else why not.
+
+    Runs in a savepoint so a constraint failure (a referenced entity or
+    predicate that no longer exists) is reported for this row instead of
+    aborting the whole unmerge. Any other error, such as a DataError after a
+    column's type has changed, is raised and rolls the whole unmerge back,
+    which fails safe.
+    """
+    import asyncpg
+
+    # Generated columns are recomputed. Columns added since the merge are not in
+    # the snapshot and take their defaults.
+    cols = [c for c, (_ident, gen) in cols_now.items() if not gen and c in row]
+    if "id" not in cols:
+        return f"table {table} no longer exists or has no id column"
+    overriding = (
+        " OVERRIDING SYSTEM VALUE"
+        if any(cols_now[c][0] == "a" for c in cols) else ""
+    )
+    collist = ", ".join(_quote_ident(c) for c in cols)
+    sql = (
+        f"INSERT INTO {table} ({collist}){overriding} "  # noqa: S608
+        f"SELECT {collist} FROM jsonb_populate_record(NULL::{table}, $1::jsonb) "
+        "ON CONFLICT DO NOTHING"
+    )
+    try:
+        async with conn.transaction():
+            n = _n(await conn.execute(sql, json.dumps(row)))
+    except asyncpg.exceptions.IntegrityConstraintViolationError as e:
+        return f"{type(e).__name__}: {e}"
+    if n != 1:
+        return ("conflict: a row with the same id or unique key exists now "
+                "(created after the merge)")
+    return None
+
+
+async def unmerge(
+    conn, merge_log_id: int, unmerged_by: str = "operator", *,
+    allow_incomplete: bool = False,
+) -> Dict[str, Any]:
     """Reverse one merge. Refuses anything it cannot reverse exactly.
 
     Runs in the caller's transaction so a partial reversal rolls back whole.
+
+    Returns {"merge_log_id", "loser", "survivor", "restored", "complete",
+    "not_restored"}. complete is True only when every row the merge deleted was
+    re-inserted and every folded mention count subtracted; not_restored says,
+    per table, what was not. A merge whose reversal did not capture its
+    deletions (schema 1 and 2) is refused unless allow_incomplete is True, in
+    which case the uncaptured rows are counted in not_restored.
     """
     row = await conn.fetchrow(
-        "SELECT id, survivor_uri, loser_uri, reversal, reverted_at "
+        "SELECT id, survivor_uri, loser_uri, rewired, reversal, reverted_at "
         "FROM entity_merge_log WHERE id = $1",
         merge_log_id,
     )
@@ -292,7 +519,39 @@ async def unmerge(conn, merge_log_id: int, unmerged_by: str = "operator") -> Dic
         logger.info("unmerge %s: in-place retype %s -> %s restored on %s",
                     merge_log_id, retype["to"], retype["from"], survivor)
         return {"merge_log_id": merge_log_id, "loser": loser, "survivor": survivor,
-                "restored": restored}
+                "restored": restored, "complete": True, "not_restored": {}}
+
+    # 0. Rows the merge deleted or folded that this reversal cannot restore.
+    #    Schema 1 and 2 captured none of them; the merge log's counts say whether
+    #    there were any. A schema 3 reversal that holds fewer than the log counts
+    #    (a call site that skipped record_merge_deletions) is treated the same way.
+    rewired = row["rewired"]
+    if isinstance(rewired, str):
+        rewired = json.loads(rewired)
+    uncaptured = _uncaptured(rewired or {}, rev)
+    if uncaptured and not allow_incomplete:
+        detail = _describe_uncaptured(uncaptured)
+        why = (
+            f"its reversal (schema {rev.get('schema')}) predates schema 3, which is "
+            f"when merges began capturing the rows they delete and the counts they fold"
+            if rev.get("schema") in (1, 2) else
+            "its reversal holds fewer deleted rows or folded counts than the merge log records"
+        )
+        raise ValueError(
+            f"merge {merge_log_id} is NOT FULLY REVERSIBLE: the merge removed {detail}, "
+            f"and {why}. Unmerging would bring the loser back without them while "
+            f"reporting success, so it is refused. Pass allow_incomplete=true to unmerge "
+            f"anyway; the response then lists these in not_restored with complete=false."
+        )
+    not_restored: Dict[str, Dict[str, Any]] = {t: dict(g) for t, g in uncaptured.items()}
+
+    deletions = rev.get("deletions") or {}
+    for table in deletions:
+        if table not in _DELETION_TABLES:
+            raise ValueError(f"reversal names an unexpected deletions table: {table}")
+    deleted_ids = {
+        table: {str(r.get("id")) for r in rows} for table, rows in deletions.items()
+    }
 
     # 1. Un-tombstone the loser. FIRST, before any link is repointed at it:
     #    migration 132's trigger on document_entity_links rewrites a link that
@@ -315,23 +574,76 @@ async def unmerge(conn, merge_log_id: int, unmerged_by: str = "operator") -> Dic
     # 2. Repoint exactly the captured rows back to the loser. The `= survivor`
     #    guard means a row someone has since moved elsewhere is left alone
     #    rather than yanked back -- and the count difference makes that visible.
+    #    Rows the merge itself deleted are restored in step 2a, not here, so
+    #    they are left out of this count.
     for key, ids in (rev.get("refs") or {}).items():
         table, col = key.split(".", 1)
         if (table, col) not in _ref_cols():
             raise ValueError(f"reversal names an unexpected column: {key}")
+        gone = deleted_ids.get(table, set())
+        ids = [str(i) for i in ids if str(i) not in gone]
         result = await conn.execute(
             f"UPDATE {table} SET {col} = $1 "  # noqa: S608
             f"WHERE id::text = ANY($2::text[]) AND {col} = $3",
-            loser, [str(i) for i in ids], survivor,
+            loser, ids, survivor,
         )
         n = int(result.split()[-1]) if result else 0
         restored[key] = n
         if n != len(ids):
             logger.warning(
-                "unmerge %s: %s restored %d of %d rows -- the rest were changed "
-                "after the merge and were deliberately left alone",
+                "unmerge %s: %s restored %d of %d rows; the rest no longer point at "
+                "the survivor (moved or deleted after the merge) and were left alone",
                 merge_log_id, key, n, len(ids),
             )
+
+    # 2a. Re-insert the rows the merge deleted, with their original ids and
+    #     content. After step 1, so the document_entity_links trigger keeps a
+    #     restored link on the now-live loser. A row that cannot go back (a row
+    #     with the same key was created after the merge, or a row it references
+    #     is gone) is reported, not forced.
+    for table, rows in deletions.items():
+        reinserted = 0
+        cols_now = await _table_columns(conn, table)
+        for r in rows:
+            why_not = await _reinsert(conn, table, r, cols_now)
+            if why_not is None:
+                reinserted += 1
+            else:
+                not_restored.setdefault(table, {}).setdefault(
+                    "rows_not_reinserted", []).append(
+                        {"id": str(r.get("id")), "reason": why_not, "row": r})
+        restored[f"{table}.deleted_rows_reinserted"] = reinserted
+        if reinserted != len(rows):
+            logger.warning("unmerge %s: re-inserted %d of %d rows the merge deleted from %s",
+                           merge_log_id, reinserted, len(rows), table)
+
+    # 2b. Take back the mention counts the merge added to survivor document
+    #     links. Subtract rather than restore the old value, so mentions added
+    #     after the merge stay. Guarded: the link must still name the survivor
+    #     and hold at least the folded count.
+    folds = rev.get("folded_counts") or []
+    if folds:
+        subtracted = 0
+        for f in folds:
+            count = int(f.get("count") or 0)
+            if count <= 0:
+                subtracted += 1
+                continue
+            n = _n(await conn.execute(
+                "UPDATE document_entity_links SET mention_count = mention_count - $2 "
+                "WHERE id::text = $1 AND entity_uri = $3 AND mention_count >= $2",
+                str(f["id"]), count, survivor,
+            ))
+            if n == 1:
+                subtracted += 1
+            else:
+                not_restored.setdefault("document_entity_links", {}).setdefault(
+                    "folded_counts_not_subtracted", []).append({
+                        "id": str(f["id"]), "count": count,
+                        "reason": "the survivor link is gone, no longer names the "
+                                  "survivor, or has a mention_count below the folded count",
+                    })
+        restored["document_entity_links.folded_counts_subtracted"] = subtracted
 
     # 3. Remove only the aliases this merge added.
     added = rev.get("aliases_added") or []
@@ -420,5 +732,9 @@ async def unmerge(conn, merge_log_id: int, unmerged_by: str = "operator") -> Dic
     )
 
     logger.info("unmerge %s: %s <- %s, restored %s", merge_log_id, loser, survivor, restored)
+    if not_restored:
+        logger.warning("unmerge %s: incomplete, not restored: %s", merge_log_id,
+                       {t: sorted(g) for t, g in not_restored.items()})
     return {"merge_log_id": merge_log_id, "loser": loser, "survivor": survivor,
-            "restored": restored}
+            "restored": restored, "complete": not not_restored,
+            "not_restored": not_restored}

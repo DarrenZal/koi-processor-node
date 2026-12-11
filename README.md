@@ -276,10 +276,9 @@ That register is maintained by hand and covers what has been found so far.
   `koi-net.` namespace, and the cutover waits for peers (1); FORGET events carry the full
   record (2); domain events use application keys as RIDs (17); inbound broadcast events
   are served to every poller (23); `/rids/fetch` lists entity RIDs the fetch endpoints
-  cannot serve (25); our poller ignores the `rid_types` of the edge it polls (27); edges
-  with peers running our code are still negotiated through our own `/handshake` (7); and
-  edge scopes mix domain and entity types (9). A deployed node must also set `KOI_BASE_URL`
-  to its KOI-net root before stock nodes can call it (14).
+  cannot serve (25); edges with peers running our code are still negotiated through our
+  own `/handshake` (7); and edge scopes mix domain and entity types (9). A deployed node
+  must also set `KOI_BASE_URL` to its KOI-net root before stock nodes can call it (14).
 - **Conformance tests:** in [`tests/conformance/`](tests/conformance/), koi-net builds and
   signs each protocol request, the tests send it to a throwaway node, and they parse and
   verify the response with the `koi_net.protocol` models: 14 pass, and 2 strict xfails pin

@@ -981,19 +981,28 @@ Tests:
   DB ones by default. `tests/interop/test_negotiation_db.py` pins that a peer cannot approve
   our proposal alone, membrane on or off.
 
-### 27. Our poller ignores the `rid_types` of the edge it polls — **DEFECT (scope, low)**
+### 27. Our poller ignored the `rid_types` of the edge it polls — **DEFECT (scope, low; fixed 2026-12-01)**
 
 Reported against the public export (koi-processor-node issue #4), and confirmed here on
-2026-11-06. `KOIPoller._poll_peer` takes the in-edge's `rid_types` and never uses it. It
-neither sends them in the poll request (koi-net's `PollEvents` has no field for them) nor
-filters what comes back. So events outside the edge's declared scope are applied if the
-publisher sends them. Upstream, a subscriber's own pipeline decides what it handles. The fix
-direction is to drop received events whose RID type (or domain, 9) the edge does not name,
-using `edge_admits`, before they are processed.
+2026-11-06. `KOIPoller._poll_peer` took the in-edge's `rid_types` and never used it. It
+neither sent them in the poll request (koi-net's `PollEvents` has no field for them) nor
+filtered what came back, so events outside the edge's declared scope were applied if the
+publisher sent them. Upstream, a subscriber's own pipeline decides what it handles.
 
-Before the fix ships, each node's copy of an in-edge has to name what the publisher's copy
-names; otherwise events a node applies today are dropped. The fix should also log what it
-drops, so that a mismatch shows instead of losing events silently.
+The poller now applies a peer's event only when it falls inside the `rid_types` of the
+`APPROVED` inbound edge for that peer (`event_in_edge_scope` in `api/event_queue.py`,
+checked before `_process_event`): a domain event by its domain name (9), any other event
+by its RID type. A vault-sync event needs `Vault-file` declared, and with
+`KOI_FEDERATE_DOCUMENTS` on, a document event needs `document` declared. An inbound edge
+with no declared types, null or empty, applies nothing. A share needs its RID type
+declared, and a share that also names a domain needs both. Every other event is confirmed,
+so it is not delivered again, and is not applied. Each poll logs the rejections as counts
+by type (`koi_poller.scope_reject`), without content, so a scope mismatch shows instead of
+losing events silently. The scope is the operator's: a handshake never changes an
+existing edge's status or `rid_types`, and a new inbound edge waits for an operator (26).
+
+Before upgrading, each node's copy of an inbound edge has to name every type the node
+relies on; otherwise events it applies today are dropped.
 
 ## What the protocol actually governs — and what it therefore does NOT
 
@@ -1245,7 +1254,7 @@ provides and what is still ours:
 | 24 | Webhook pusher needs a signed response carrying our `queued` count | DEFECT (interop; fixed 2026-11-05) |
 | 25 | `/rids/fetch` lists entity RIDs that the fetch endpoints cannot serve | DEFECT (interop, latent) |
 | 26 | `/handshake` approves every caller's edge, accepts unsigned profiles | DEFECT (security; pre-existing; fixed 2026-11-06) |
-| 27 | Our poller ignores the `rid_types` of the edge it polls | DEFECT (scope, low) |
+| 27 | Our poller ignored the `rid_types` of the edge it polls | DEFECT (scope, low; fixed 2026-12-01) |
 
 ## Related
 

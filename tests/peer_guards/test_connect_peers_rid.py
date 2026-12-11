@@ -63,7 +63,7 @@ def run_script(tmp_path, rid, name="remote-peer", alias="remote"):
     (stub / "psycopg2.py").write_text(STUB_PSYCOPG2)
     (cfg / "config" / "personal.env").write_text(
         "KOI_NET_REQUIRE_APPROVED_EDGE_FOR_POLL=true\nKOI_ENFORCE_SOURCE_KEY_RID_BINDING=true\n"
-        "KOI_BASE_URL=http://192.0.2.10:8351\n")
+        "KOI_BASE_URL=http://192.0.2.10:8000\n")
     (state / "admin_token").write_text("test-admin-token-not-a-real-secret\n")
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps([{"peer_name": "someone-else", "node_rid": GOOD_RID, "koi_pubkey": ""}]))
@@ -81,7 +81,7 @@ def run_script(tmp_path, rid, name="remote-peer", alias="remote"):
         "NC_REMOTE_HEALTH": str(remote), "NC_LOCAL_HEALTH": str(local),
         "NC_MARK1": str(markers[0]), "NC_MARK2": str(markers[1]), "NC_MARK3": str(markers[2]),
     }
-    proc = subprocess.run(["/bin/bash", str(SCRIPT), "http://peer.invalid:8351", alias], input="y\ny\n", env=env,
+    proc = subprocess.run(["/bin/bash", str(SCRIPT), "http://peer.invalid:8000", alias], input="y\ny\n", env=env,
                           capture_output=True, text=True, timeout=60)
     logs = {k: (tmp_path / f).read_text() if (tmp_path / f).exists() else "" for k, f in
             (("curl", "curl.log"), ("psy", "psy.log"))}

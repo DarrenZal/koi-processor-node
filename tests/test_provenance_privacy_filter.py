@@ -91,7 +91,7 @@ class FakeConn:
 
 @pytest.fixture
 def pm(monkeypatch):
-    monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@localhost:5432/db")  # mocked; never dialed
+    monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@127.0.0.1:1/x")  # mocked; never dialed
     monkeypatch.syspath_prepend(str(API_DIR))
     sys.modules.pop("pipeline_metadata_api", None)
     return importlib.import_module("pipeline_metadata_api")

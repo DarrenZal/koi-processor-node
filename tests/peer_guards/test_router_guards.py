@@ -45,7 +45,7 @@ def env(monkeypatch, tmp_path):
     for name in ("_db_pool", "_event_queue", "_node_profile", "_private_key", "_vault_sync"):
         monkeypatch.setattr(R, name, None)
     monkeypatch.setattr(R, "_node_profile", NodeProfile(
-        node_rid=OWN, node_name="test-self", node_type="FULL", base_url="http://self.invalid:8351",
+        node_rid=OWN, node_name="test-self", node_type="FULL", base_url="http://self.invalid:8000",
         provides=NodeProvides(event=["orn:koi-net.specdoc"], state=[])))
     return monkeypatch
 
@@ -59,7 +59,7 @@ class Peer:
 
     def profile(self):
         return {"node_rid": self.rid, "node_name": self.name, "node_type": "FULL",
-                "base_url": "http://peer.invalid:8351", "provides": {"event": ["orn:koi-net.specdoc"], "state": []},
+                "base_url": "http://peer.invalid:8000", "provides": {"event": ["orn:koi-net.specdoc"], "state": []},
                 "public_key": self.der}
 
     def sign(self, payload):
@@ -89,7 +89,7 @@ def run(pg, scenario):
 
 async def add_node(conn, peer):
     await conn.execute("INSERT INTO koi_net_nodes (node_rid, node_name, node_type, base_url, public_key, status) "
-                       "VALUES ($1, $2, 'FULL', 'http://peer.invalid:8351', $3, 'active')", peer.rid, peer.name, peer.der)
+                       "VALUES ($1, $2, 'FULL', 'http://peer.invalid:8000', $3, 'active')", peer.rid, peer.name, peer.der)
 
 
 async def add_edge(conn, source, target, status="APPROVED"):

@@ -5,19 +5,15 @@ The receiver applies only what an APPROVED inbound edge declares
 could create an APPROVED inbound edge for a new node, and a re-handshake rewrote
 an existing edge's rid_types to whatever the peer said it provides.
 
-DB tests run inside a rolled-back transaction on POSTGRES_URL and are skipped
-when it is unset.
+DB tests run inside a rolled-back transaction on KOI_TEST_DATABASE_URL (see
+tests/koi_test_targets.py) and are skipped when it is unset.
 """
 
-import os
 import uuid
 
 import pytest
 
-from tests.test_receiver_edge_scope import SELF, _SingleConnPool, _uid, anyio_backend, conn  # noqa: F401
-
-DB_URL = os.getenv("POSTGRES_URL")
-needs_db = pytest.mark.skipif(not DB_URL, reason="POSTGRES_URL not set")
+from tests.test_receiver_edge_scope import SELF, _SingleConnPool, _uid, anyio_backend, conn, needs_db  # noqa: F401
 
 
 @pytest.fixture

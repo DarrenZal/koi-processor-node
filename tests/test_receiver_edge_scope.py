@@ -9,19 +9,20 @@ the peer's own code, so it cannot protect this node. Covered here:
   T. A remote task event cannot change or delete a task it did not send.
   (Handshake: tests/test_handshake_edge_scope.py.)
 
-DB tests run inside a rolled-back transaction on POSTGRES_URL and are skipped
-when it is unset.
+DB tests run inside a rolled-back transaction on KOI_TEST_DATABASE_URL (see
+tests/koi_test_targets.py) and are skipped when it is unset.
 """
 
 import json
-import os
 import uuid
 from unittest.mock import AsyncMock
 
 import pytest
 
-DB_URL = os.getenv("POSTGRES_URL")
-needs_db = pytest.mark.skipif(not DB_URL, reason="POSTGRES_URL not set")
+from tests import koi_test_targets as targets
+
+DB_URL = targets.configured(targets.DATABASE_VAR)
+needs_db = pytest.mark.skipif(not DB_URL, reason=f"{targets.DATABASE_VAR} not set")
 
 PEER_EDGE_TYPES = ["Organization", "Person", "Project", "Concept", "Location", "Vault-file"]
 PEER = "orn:koi-net.node:scope-peer+aaaa"
@@ -405,6 +406,23 @@ class TestPollerScope:
         await poller._poll_peer(source_node=PEER, base_url="http://peer.invalid", rid_types=PEER_EDGE_TYPES + ["task"])
 
         assert await conn.fetchval("SELECT count(*) FROM task_registry WHERE task_key = $1", f"scope-task-{uid}") == 1
+
+    @needs_db
+    @pytest.mark.anyio
+    async def test_issue_4_reproduction_task_event_on_a_vault_file_only_edge(self, monkeypatch, conn):
+        # koi-processor-node issue #4 as reported: a NEW task event polled on an edge
+        # that declares only Vault-file used to appear in task_registry.
+        key = f"audit-scope-task-{_uid()}"
+        event = {"event_id": f"e-{key}", "rid": key, "event_type": "NEW",
+                 "contents": {"_koi_domain": "task",
+                              "payload": {"task_key": key, "title": "audit marker task"}}}
+        poller = _bare_poller(monkeypatch, {"events": [event]}, pool=_SingleConnPool(conn))
+
+        await poller._poll_peer(source_node=PEER, base_url="http://peer.invalid", rid_types=["Vault-file"])
+
+        assert await conn.fetchval("SELECT count(*) FROM task_registry WHERE task_key = $1", key) == 0
+        # Confirmed, so the publisher does not deliver it again.
+        assert poller._confirm_events.await_args.kwargs["event_ids"] == [f"e-{key}"]
 
 
 # ---------------------------------------------------------------------------

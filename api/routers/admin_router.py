@@ -58,7 +58,8 @@ from pydantic import BaseModel, Field
 from api.auth_deps import make_service_token_auth
 from api.resolution_primitives import normalize_alias_list
 from api.merge_reversal import (
-    REVERSAL_SCHEMA, capture_reversal, unmerge, persona_merge_hazard,
+    REVERSAL_SCHEMA, MergeDeletions, capture_reversal, persona_merge_hazard,
+    record_merge_deletions, unmerge,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,11 @@ def _count(status: str) -> int:
         return int(status.rsplit(" ", 1)[-1])
     except (ValueError, AttributeError):
         return 0
+
+
+def _ids(rows) -> List[str]:
+    """The `id` column of RETURNING rows."""
+    return [r["id"] for r in rows]
 
 
 # --- Closure ---------------------------------------------------------------
@@ -224,6 +230,14 @@ class EntityUnmergeRequest(BaseModel):
                     "identities an exact undo needs no longer exist, and a best-effort "
                     "reversal would repoint arbitrary rows and manufacture wrong "
                     "provenance while reporting success.")
+    allow_incomplete: bool = Field(
+        False,
+        description="Merges recorded before reversal schema 3 did not capture the rows "
+                    "their dedupe and self-loop steps deleted, or the mention counts "
+                    "folded into the survivor's document links. Such a merge is REFUSED "
+                    "when its log shows it deleted or folded anything. Set true to "
+                    "unmerge it anyway; the response then reports those rows in "
+                    "not_restored and complete=false.")
 
 
 class EntityUnmergeResponse(BaseModel):
@@ -233,6 +247,13 @@ class EntityUnmergeResponse(BaseModel):
     dry_run: bool
     applied: bool
     restored: Dict[str, int] = {}
+    # True only when every row the merge deleted was re-inserted and every
+    # mention count it folded was subtracted. The not_reversed gaps (array and
+    # JSONB references, tables without an id) are reported separately.
+    complete: bool
+    # Per table: rows_not_reinserted (with reason and row), folded_counts_not_subtracted,
+    # and, for reversals that did not capture them, uncaptured_deletions/_folds counts.
+    not_restored: Dict[str, Any] = {}
     not_reversed: Dict[str, Any] = {}
 
 
@@ -253,11 +274,11 @@ class EntityMergeRequest(BaseModel):
         ...,
         description="REQUIRED — no default. If true, perform the full rewire inside a "
                     "transaction, report the per-table counts, then ROLL BACK — nothing is "
-                    "committed. If false, the merge is applied and committed "
-                    "(loser tombstoned; rewire is NOT easily reversible — colliding rows in "
-                    "UNIQUE-constrained tables are deduped/deleted outright and only "
-                    "per-table counts are logged, not row-level before-state). Every caller "
-                    "must explicitly choose; there is no safe default for this operation.")
+                    "committed. If false, the merge is applied and committed (loser "
+                    "tombstoned; colliding rows in UNIQUE-constrained tables are deleted, "
+                    "after their full rows are captured in entity_merge_log.reversal so "
+                    "POST /entities/unmerge can restore them). Every caller must explicitly "
+                    "choose; there is no safe default for this operation.")
 
 
 class EntityMergeResponse(BaseModel):
@@ -303,11 +324,19 @@ def create_router(pool) -> APIRouter:
     router = APIRouter(tags=["admin"])
     require_service_auth = make_service_token_auth(pool)
 
-    async def _do_merge(conn, survivor: str, loser: str, merged_by: str) -> Dict[str, Any]:
+    async def _do_merge(
+        conn, survivor: str, loser: str, merged_by: str, deleted: MergeDeletions,
+    ) -> Dict[str, Any]:
         """Rewire every reference loser->survivor inside the caller's transaction.
 
         Returns the per-table counts dict. Assumes validation already passed
         (both exist, survivor live, loser not already merged, survivor != loser).
+
+        The ids of the rows it deletes, and the mention counts it folds into
+        survivor document links, go into `deleted`, not into the returned dict:
+        that dict is stored as entity_merge_log.rewired, which holds counts only.
+        The caller passes `deleted` to record_merge_deletions() so the reversal
+        can restore them.
         """
         rewired: Dict[str, Any] = {}
 
@@ -337,31 +366,47 @@ def create_router(pool) -> APIRouter:
         #        NULL object_uri rows are never deduped: Postgres UNIQUE treats
         #        NULLs as distinct, so a blind rewrite of them can't collide.
         er: Dict[str, int] = {}
-        er["subject_deduped"] = _count(await conn.execute("""
+        # Relationships between the loser and the survivor would become
+        # survivor->survivor self-loops at the rewire. The migrated schema's
+        # CHECK (subject_uri <> object_uri) rejects that UPDATE, which failed the
+        # whole merge, so delete them first. They count as self-loops below.
+        between = deleted.add("entity_relationships", _ids(await conn.fetch(
+            "DELETE FROM entity_relationships "
+            "WHERE (subject_uri = $1 AND object_uri = $2) "
+            "   OR (subject_uri = $2 AND object_uri = $1) "
+            "RETURNING id::text AS id",
+            loser, survivor)))
+        er["subject_deduped"] = deleted.add("entity_relationships", _ids(await conn.fetch("""
             DELETE FROM entity_relationships el
             WHERE el.subject_uri = $1
               AND EXISTS (SELECT 1 FROM entity_relationships e2
                           WHERE e2.subject_uri = $2
                             AND e2.predicate = el.predicate
                             AND e2.object_uri = el.object_uri)
-        """, loser, survivor))
+            RETURNING el.id::text AS id
+        """, loser, survivor)))
         er["subject_rewired"] = _count(await conn.execute(
             "UPDATE entity_relationships SET subject_uri = $2 WHERE subject_uri = $1",
             loser, survivor))
-        er["object_deduped"] = _count(await conn.execute("""
+        er["object_deduped"] = deleted.add("entity_relationships", _ids(await conn.fetch("""
             DELETE FROM entity_relationships el
             WHERE el.object_uri = $1
               AND EXISTS (SELECT 1 FROM entity_relationships e2
                           WHERE e2.object_uri = $2
                             AND e2.predicate = el.predicate
                             AND e2.subject_uri = el.subject_uri)
-        """, loser, survivor))
+            RETURNING el.id::text AS id
+        """, loser, survivor)))
         er["object_rewired"] = _count(await conn.execute(
             "UPDATE entity_relationships SET object_uri = $2 WHERE object_uri = $1",
             loser, survivor))
-        er["self_loops_deleted"] = _count(await conn.execute(
-            "DELETE FROM entity_relationships WHERE subject_uri = $1 AND object_uri = $1",
-            survivor))
+        # Still needed where entity_relationships has no such CHECK: there the
+        # loser's own self-loops arrive here rewired, and survivor self-loops
+        # that predate the merge are removed too.
+        er["self_loops_deleted"] = between + deleted.add("entity_relationships", _ids(await conn.fetch(
+            "DELETE FROM entity_relationships WHERE subject_uri = $1 AND object_uri = $1 "
+            "RETURNING id::text AS id",
+            survivor)))
         rewired["entity_relationships"] = er
 
         # --- 2. document_entity_links — UNIQUE(document_rid, entity_uri),
@@ -369,19 +414,23 @@ def create_router(pool) -> APIRouter:
         #        colliding survivor row, drop the colliding loser rows, then
         #        rewrite the rest.
         del_: Dict[str, int] = {}
-        del_["merged"] = _count(await conn.execute("""
+        folded = await conn.fetch("""
             UPDATE document_entity_links s
             SET mention_count = COALESCE(s.mention_count, 0) + COALESCE(l.mention_count, 0)
             FROM document_entity_links l
             WHERE l.entity_uri = $1 AND s.entity_uri = $2
               AND s.document_rid = l.document_rid
-        """, loser, survivor))
-        del_["deduped"] = _count(await conn.execute("""
+            RETURNING s.id::text AS id, COALESCE(l.mention_count, 0) AS count
+        """, loser, survivor)
+        deleted.folded.extend({"id": r["id"], "count": r["count"]} for r in folded)
+        del_["merged"] = len(folded)
+        del_["deduped"] = deleted.add("document_entity_links", _ids(await conn.fetch("""
             DELETE FROM document_entity_links l
             WHERE l.entity_uri = $1
               AND EXISTS (SELECT 1 FROM document_entity_links s
                           WHERE s.entity_uri = $2 AND s.document_rid = l.document_rid)
-        """, loser, survivor))
+            RETURNING l.id::text AS id
+        """, loser, survivor)))
         del_["rewired"] = _count(await conn.execute(
             "UPDATE document_entity_links SET entity_uri = $2 WHERE entity_uri = $1",
             loser, survivor))
@@ -391,7 +440,7 @@ def create_router(pool) -> APIRouter:
         #        COALESCEs NULL subject/object to '', so dedup must match with
         #        the same COALESCE semantics (NULLs collide).
         pr: Dict[str, int] = {}
-        pr["subject_deduped"] = _count(await conn.execute("""
+        pr["subject_deduped"] = deleted.add("pending_relationships", _ids(await conn.fetch("""
             DELETE FROM pending_relationships el
             WHERE el.subject_uri = $1
               AND EXISTS (SELECT 1 FROM pending_relationships e2
@@ -400,11 +449,12 @@ def create_router(pool) -> APIRouter:
                             AND COALESCE(e2.object_uri,'') = COALESCE(el.object_uri,'')
                             AND e2.raw_unknown_label = el.raw_unknown_label
                             AND e2.unknown_side = el.unknown_side)
-        """, loser, survivor))
+            RETURNING el.id::text AS id
+        """, loser, survivor)))
         pr["subject_rewired"] = _count(await conn.execute(
             "UPDATE pending_relationships SET subject_uri = $2 WHERE subject_uri = $1",
             loser, survivor))
-        pr["object_deduped"] = _count(await conn.execute("""
+        pr["object_deduped"] = deleted.add("pending_relationships", _ids(await conn.fetch("""
             DELETE FROM pending_relationships el
             WHERE el.object_uri = $1
               AND EXISTS (SELECT 1 FROM pending_relationships e2
@@ -413,13 +463,15 @@ def create_router(pool) -> APIRouter:
                             AND COALESCE(e2.subject_uri,'') = COALESCE(el.subject_uri,'')
                             AND e2.raw_unknown_label = el.raw_unknown_label
                             AND e2.unknown_side = el.unknown_side)
-        """, loser, survivor))
+            RETURNING el.id::text AS id
+        """, loser, survivor)))
         pr["object_rewired"] = _count(await conn.execute(
             "UPDATE pending_relationships SET object_uri = $2 WHERE object_uri = $1",
             loser, survivor))
-        pr["self_loops_deleted"] = _count(await conn.execute(
-            "DELETE FROM pending_relationships WHERE subject_uri = $1 AND object_uri = $1",
-            survivor))
+        pr["self_loops_deleted"] = deleted.add("pending_relationships", _ids(await conn.fetch(
+            "DELETE FROM pending_relationships WHERE subject_uri = $1 AND object_uri = $1 "
+            "RETURNING id::text AS id",
+            survivor)))
         rewired["pending_relationships"] = pr
 
         # Deployments differ: a fresh personal install has no signals or requirements table.
@@ -582,7 +634,10 @@ def create_router(pool) -> APIRouter:
             merged_into_existing = True
             retype_block["branch"] = "live_twin"
             reversal = await capture_reversal(conn, loser=old_uri, survivor=new_uri)
-            rewired = await _do_merge(conn, survivor=new_uri, loser=old_uri, merged_by=retyped_by)
+            deleted = MergeDeletions()
+            rewired = await _do_merge(conn, survivor=new_uri, loser=old_uri,
+                                      merged_by=retyped_by, deleted=deleted)
+            record_merge_deletions(reversal, deleted)
         elif twin is not None:
             # A TOMBSTONED row occupies the new-typed URI. The old code fell
             # through to the INSERT below and died on
@@ -637,8 +692,10 @@ def create_router(pool) -> APIRouter:
                 new_type, phonetic_code, new_uri)
             merged_into_existing = True
             reversal = await capture_reversal(conn, loser=old_uri, survivor=new_uri)
+            deleted = MergeDeletions()
             rewired = await _do_merge(
-                conn, survivor=new_uri, loser=old_uri, merged_by=retyped_by)
+                conn, survivor=new_uri, loser=old_uri, merged_by=retyped_by, deleted=deleted)
+            record_merge_deletions(reversal, deleted)
             rewired["resurrected_tombstone"] = 1
         else:
             # Mint the new-typed row by copying the source row server-side.
@@ -675,7 +732,10 @@ def create_router(pool) -> APIRouter:
             # Captured AFTER the INSERT (the survivor must exist to read its
             # aliases) but BEFORE _do_merge rewires anything.
             reversal = await capture_reversal(conn, loser=old_uri, survivor=new_uri)
-            rewired = await _do_merge(conn, survivor=new_uri, loser=old_uri, merged_by=retyped_by)
+            deleted = MergeDeletions()
+            rewired = await _do_merge(conn, survivor=new_uri, loser=old_uri,
+                                      merged_by=retyped_by, deleted=deleted)
+            record_merge_deletions(reversal, deleted)
 
         # _do_merge rewrites entity_rid_mappings.canonical_uri old->new but NOT
         # the type column — bring it to the new type here.
@@ -714,10 +774,12 @@ def create_router(pool) -> APIRouter:
             await tx.start()
             try:
                 result = await unmerge(
-                    conn, body.merge_log_id, body.unmerged_by or identity)
+                    conn, body.merge_log_id, body.unmerged_by or identity,
+                    allow_incomplete=body.allow_incomplete)
                 # Surface what the reversal did NOT restore, so a caller is never
                 # told "reverted" when array/jsonb/no-PK references still point at
-                # the survivor.
+                # the survivor (not_reversed), or when rows the merge deleted could
+                # not be put back (not_restored, complete=false).
                 rev = await conn.fetchval(
                     "SELECT reversal FROM entity_merge_log WHERE id = $1",
                     body.merge_log_id)
@@ -743,6 +805,8 @@ def create_router(pool) -> APIRouter:
             dry_run=body.dry_run,
             applied=not body.dry_run,
             restored=result["restored"],
+            complete=result["complete"],
+            not_restored=result["not_restored"],
             not_reversed=not_reversed,
         )
 
@@ -833,7 +897,11 @@ def create_router(pool) -> APIRouter:
 
                 reversal = await capture_reversal(conn, loser=loser, survivor=survivor)
 
-                rewired = await _do_merge(conn, survivor, loser, merged_by)
+                deleted = MergeDeletions()
+                rewired = await _do_merge(conn, survivor, loser, merged_by, deleted)
+                # Keeps the full rows the merge deleted and the counts it folded,
+                # so unmerge can restore them; drops capture_reversal's snapshot.
+                record_merge_deletions(reversal, deleted)
                 survivor_aliases = await conn.fetchval(
                     "SELECT aliases FROM entity_registry WHERE fuseki_uri = $1", survivor)
 

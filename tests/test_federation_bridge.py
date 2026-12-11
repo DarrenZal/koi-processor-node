@@ -1,7 +1,7 @@
 """Tests for the federation domain event bridge.
 
 Covers:
-  1. EventQueue: _koi_domain events bypass rid_types filter
+  1. EventQueue: _koi_domain events are scoped by the edge's rid_types
   2. KOIPoller: _process_event dispatches domain events to handlers
   3. DomainEventHandlers: UPSERT for entity, task, claim, attestation, commitment, pool
   4. DomainEventHandlers: FORGET deletes rows

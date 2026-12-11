@@ -25,6 +25,7 @@ from typing import Optional, Tuple
 import aiohttp
 
 from api import crawl_llm
+from api.public_net import public_only_connector
 from api.web_fetcher import (
     FETCH_TIMEOUT,
     MAX_REDIRECT_HOPS,
@@ -48,7 +49,12 @@ async def _fetch_image_once(
     proxy: str | None = None,
 ) -> Optional[Tuple[bytes, str, str]]:
     timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    # Without an operator proxy, the connector looks each hostname up when it
+    # connects and connects only to checked public addresses, so a name cannot pass
+    # URLValidator with one address and connect to another. With a proxy, the proxy
+    # makes the connection, so the default connector is used to reach it.
+    connector = None if proxy else public_only_connector()
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         current = url
         for _ in range(MAX_REDIRECT_HOPS + 1):
             async with session.get(
