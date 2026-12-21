@@ -154,7 +154,8 @@ async def _create_retype_schema(pool, schema: str) -> None:
                 survivor_uri TEXT NOT NULL, loser_uri TEXT NOT NULL,
                 rewired JSONB NOT NULL DEFAULT '{}',
                 merged_by TEXT, merged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                reverted_at TIMESTAMPTZ
+                reverted_at TIMESTAMPTZ,
+                reversal JSONB  -- migration 118
             )
         """)
 

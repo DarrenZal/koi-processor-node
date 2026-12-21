@@ -578,7 +578,7 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
         logger.warning("Scrapling not installed, cannot bypass anti-bot protection")
         return None
 
-    def _fetch_sync(proxy_url):
+    def _fetch_sync(proxy):
         kwargs = {
             "headless": True,
             "network_idle": True,
@@ -587,7 +587,7 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
             "timeout": SCRAPLING_TIMEOUT * 1000,  # ms
             # WebRTC can send UDP to any address, outside the proxy.
             "block_webrtc": True,
-            "proxy": proxy_url,
+            "proxy": proxy,
         }
 
         try:
@@ -603,15 +603,16 @@ async def fetch_html_with_scrapling(url: str) -> Optional[str]:
     # The browser reaches the network only through a proxy. With no operator proxy
     # configured, that is PublicOnlyProxy, which looks each host up when it connects
     # and connects only to checked public addresses (redirects and subresources
-    # included). An operator proxy (SCRAPING_PROXY_URL) makes those connections itself.
+    # included), and accepts only its own per-run credentials. An operator proxy
+    # (SCRAPING_PROXY_URL) makes those connections itself.
     try:
         async with contextlib.AsyncExitStack() as stack:
             if _PROXY_URL:
-                proxy_url = _PROXY_URL
+                proxy = _PROXY_URL
             else:
-                proxy_url = (await stack.enter_async_context(PublicOnlyProxy())).url
+                proxy = (await stack.enter_async_context(PublicOnlyProxy())).browser_proxy
             html = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, _fetch_sync, proxy_url),
+                asyncio.get_running_loop().run_in_executor(None, _fetch_sync, proxy),
                 timeout=SCRAPLING_TIMEOUT,
             )
         if html:
@@ -747,18 +748,22 @@ async def fetch_html_with_playwright(url: str, proxy: Optional[str] = None) -> O
         # that is PublicOnlyProxy, which looks each host up when it connects and
         # connects only to checked public addresses, so a name cannot pass the route
         # gate below with one address and be fetched from another. Playwright also
-        # sends loopback traffic through it, because no bypass list is set.
-        if not proxy:
+        # sends loopback traffic through it, because no bypass list is set. Its
+        # credentials are made for this run, so no other local process can use it.
+        if proxy:
+            proxy_settings = {"server": proxy}
+        else:
             try:
-                proxy = (await stack.enter_async_context(PublicOnlyProxy())).url
+                proxy_settings = (await stack.enter_async_context(PublicOnlyProxy())).browser_proxy
             except Exception as e:
                 logger.warning(f"Playwright: could not start the checked proxy: {e}")
                 return None
-        return await _render_with_playwright(url, proxy)
+        return await _render_with_playwright(url, proxy_settings)
 
 
-async def _render_with_playwright(url: str, proxy: str) -> Optional[str]:
-    """Render ``url`` in headless Chromium whose traffic all goes through ``proxy``."""
+async def _render_with_playwright(url: str, proxy: Dict[str, str]) -> Optional[str]:
+    """Render ``url`` in headless Chromium whose traffic all goes through ``proxy``
+    (Playwright's proxy settings: server, and username and password if needed)."""
     pw = None
     browser = None
     try:
@@ -770,7 +775,7 @@ async def _render_with_playwright(url: str, proxy: str) -> Optional[str]:
                 # WebRTC can send UDP to any address, outside the proxy.
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ],
-            "proxy": {"server": proxy},
+            "proxy": proxy,
         }
         browser = await pw.chromium.launch(**launch_kwargs)
         context = await browser.new_context(

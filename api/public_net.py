@@ -15,7 +15,8 @@ checked:
   Scrapling). The browser sends every request through it, including redirects,
   subresources and websockets, and the proxy makes the checked connection. Playwright
   sends loopback traffic through a configured proxy too, unless the proxy's bypass
-  list names a loopback host, so this module never sets one.
+  list names a loopback host, so this module never sets one. Each proxy has its own
+  random password, so other local processes cannot use it while it listens.
 
 An IP literal in a URL is checked by ``URLValidator`` before each request and needs
 no lookup, so there is nothing for a second lookup to change.
@@ -23,10 +24,13 @@ no lookup, so there is nothing for a second lookup to change.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import ipaddress
 import logging
+import secrets
 import socket
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -207,23 +211,37 @@ _BAD_GATEWAY = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: cl
 _BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 _TOO_LARGE = (b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n"
               b"Connection: close\r\n\r\n")
+_LENGTH_REQUIRED = b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+_AUTH_REQUIRED = (b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                  b'Proxy-Authenticate: Basic realm="koi"\r\n'
+                  b"Content-Length: 0\r\nConnection: close\r\n\r\n")
 
 
 class PublicOnlyProxy:
     """A local HTTP proxy that connects only to checked public addresses.
 
-    Use it as an async context manager and give the browser ``proxy.url``. It listens
-    on 127.0.0.1 on a free port. It answers CONNECT (HTTPS and websockets) by opening
-    the checked connection and relaying bytes, and forwards an absolute-form plain HTTP
-    request with ``Connection: close``. A refused host gets 403, a name that does not
-    resolve or a failed connection gets 502.
+    Use it as an async context manager and give the browser ``proxy.browser_proxy``.
+    It listens on 127.0.0.1 on a free port and accepts only requests that carry its
+    credentials (Basic Proxy-Authorization). The password is random and made for each
+    proxy, so another local process cannot use the proxy while it runs. It answers
+    CONNECT (HTTPS and websockets) by opening the checked connection and relaying
+    bytes, and forwards one absolute-form plain HTTP request per connection with
+    ``Connection: close``: the request head, then exactly Content-Length body bytes,
+    and nothing else the client sends. A request without the credentials gets 407, a
+    plain HTTP request with Transfer-Encoding gets 411, a refused host gets 403, a name
+    that does not resolve or a failed connection gets 502.
     """
 
     def __init__(self, connect_timeout: float = 30.0, head_timeout: float = 30.0):
         self.connect_timeout = connect_timeout
         self.head_timeout = head_timeout
         self.url: Optional[str] = None
+        self.username = "koi"
+        self.password = secrets.token_urlsafe(32)
+        self._credentials = base64.b64encode(
+            f"{self.username}:{self.password}".encode("ascii"))
         self.refused = 0
+        self.unauthorized = 0
         self._server: Optional[asyncio.base_events.Server] = None
         self._tasks: Set[asyncio.Task] = set()
 
@@ -232,6 +250,27 @@ class PublicOnlyProxy:
         port = self._server.sockets[0].getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
         return self
+
+    @property
+    def browser_proxy(self) -> Dict[str, str]:
+        """Proxy settings for Playwright's ``proxy`` launch option and for Scrapling."""
+        if self.url is None:
+            raise RuntimeError("PublicOnlyProxy is not running")
+        return {"server": self.url, "username": self.username, "password": self.password}
+
+    def _check_credentials(self, header_block: bytes) -> Optional[bool]:
+        """True when a Proxy-Authorization header carries this proxy's credentials,
+        False when one carries other credentials, None when there is none."""
+        found = False
+        for line in header_block.split(b"\r\n"):
+            name, sep, value = line.partition(b":")
+            if not sep or name.strip().lower() != b"proxy-authorization":
+                continue
+            found = True
+            scheme, _, token = value.strip().partition(b" ")
+            if scheme.lower() == b"basic" and hmac.compare_digest(token.strip(), self._credentials):
+                return True
+        return False if found else None
 
     async def __aexit__(self, *exc) -> None:
         if self._server is None:
@@ -279,6 +318,16 @@ class PublicOnlyProxy:
                 writer.write(_BAD_REQUEST)
                 return
             method, target, version = parts
+            credentials = self._check_credentials(header_block)
+            if credentials is not True:
+                self.unauthorized += 1
+                if credentials is None:
+                    # Browsers send credentials only after a 407, so this is normal.
+                    logger.debug("browser_proxy: asked for credentials")
+                else:
+                    logger.warning("browser_proxy_unauthorized: wrong credentials")
+                writer.write(_AUTH_REQUIRED)
+                return
 
             if method == b"CONNECT":
                 try:
@@ -304,6 +353,14 @@ class PublicOnlyProxy:
                 if dest.scheme != "http" or not host:
                     writer.write(_BAD_REQUEST)
                     return
+                try:
+                    length = _body_length(header_block)
+                except ValueError:
+                    writer.write(_BAD_REQUEST)
+                    return
+                if length is None:
+                    writer.write(_LENGTH_REQUIRED)
+                    return
                 path = dest.path or "/"
                 if dest.query:
                     path += "?" + dest.query
@@ -313,7 +370,15 @@ class PublicOnlyProxy:
                 up_writer.write(b" ".join([method, path.encode("latin-1"), version]) + b"\r\n"
                                 + b"".join(line + b"\r\n" for line in kept)
                                 + b"Connection: close\r\n\r\n")
+                await _copy_exactly(reader, up_writer, length)
                 await up_writer.drain()
+                # One request per connection. Whatever the client sends after this
+                # request's body is never relayed, so a client that reuses the
+                # connection cannot send a second request, which would carry the proxy
+                # credentials and might name another host, to this upstream. The
+                # connection closes when the upstream does.
+                await _relay(up_reader, writer)
+                return
 
             await asyncio.gather(_relay(reader, up_writer), _relay(up_reader, writer),
                                  return_exceptions=True)
@@ -333,6 +398,43 @@ class PublicOnlyProxy:
                         pass
             if task is not None:
                 self._tasks.discard(task)
+
+
+def _body_length(header_block: bytes) -> Optional[int]:
+    """The request body length from Content-Length (0 when absent).
+
+    None when the request has Transfer-Encoding, whose body length the proxy does not
+    parse. ValueError for a Content-Length that is not one non-negative integer.
+    """
+    values = set()
+    for line in header_block.split(b"\r\n"):
+        name, sep, value = line.partition(b":")
+        if not sep:
+            continue
+        name = name.strip().lower()
+        if name == b"transfer-encoding":
+            return None
+        if name == b"content-length":
+            values.add(value.strip())
+    if not values:
+        return 0
+    if len(values) != 1:
+        raise ValueError("conflicting Content-Length headers")
+    value = values.pop()
+    if not value.isdigit():
+        raise ValueError("Content-Length is not a non-negative integer")
+    return int(value)
+
+
+async def _copy_exactly(src: asyncio.StreamReader, dst: asyncio.StreamWriter, n: int) -> None:
+    """Copy exactly ``n`` bytes from src to dst. ConnectionError if src ends first."""
+    while n > 0:
+        data = await src.read(min(n, 65536))
+        if not data:
+            raise ConnectionError("client closed before sending the whole body")
+        dst.write(data)
+        await dst.drain()
+        n -= len(data)
 
 
 async def _relay(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:

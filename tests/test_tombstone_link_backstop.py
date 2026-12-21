@@ -39,6 +39,14 @@ async def conn():
     c = await asyncpg.connect(targets.database_url())
     tx = c.transaction()
     await tx.start()
+    # Every test starts without migration 132's trigger, as the docstring says: a
+    # database built by the full migration chain already has it. The rollback below
+    # puts it back. Tests that need it apply 132 inside the transaction. DROP TRIGGER
+    # locks the table until the rollback, so give up rather than queue behind other
+    # sessions' queries.
+    await c.execute("SET LOCAL lock_timeout = '2s'")
+    await c.execute("DROP TRIGGER IF EXISTS trg_document_entity_links_live_entity_uri "
+                    "ON document_entity_links")
     yield c
     await tx.rollback()   # nothing this file does ever persists
     await c.close()

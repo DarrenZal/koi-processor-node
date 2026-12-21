@@ -8,6 +8,7 @@ Nothing here opens a socket to anything but 127.0.0.1.
 from __future__ import annotations
 
 import asyncio
+import base64
 import http.server
 import socket
 import threading
@@ -153,24 +154,30 @@ def _run_with_proxy(fn):
     return asyncio.run(main())
 
 
+def _auth(proxy, username=None, password=None) -> str:
+    """A Proxy-Authorization header line carrying ``proxy``'s credentials."""
+    pair = f"{username or proxy.username}:{password or proxy.password}".encode()
+    return f"Proxy-Authorization: Basic {base64.b64encode(pair).decode()}\r\n"
+
+
 @pytest.mark.parametrize("target", ["evil.test", "127.0.0.1", "[::1]"])
 def test_proxy_refuses_connect_to_a_non_public_destination(site, names, target):
     out, refused = _run_with_proxy(lambda p: _exchange(
-        p.url, f"CONNECT {target}:{site} HTTP/1.1\r\nHost: {target}:{site}\r\n\r\n".encode()))
+        p.url, f"CONNECT {target}:{site} HTTP/1.1\r\nHost: {target}:{site}\r\n{_auth(p)}\r\n".encode()))
     assert out.startswith(b"HTTP/1.1 403")
     assert refused == 1 and _Fixture.hits == []
 
 
 def test_proxy_refuses_a_plain_http_request_to_a_non_public_destination(site, names):
-    req = f"GET http://evil.test:{site}/ HTTP/1.1\r\nHost: evil.test:{site}\r\n\r\n".encode()
-    out, refused = _run_with_proxy(lambda p: _exchange(p.url, req))
+    out, refused = _run_with_proxy(lambda p: _exchange(
+        p.url, f"GET http://evil.test:{site}/ HTTP/1.1\r\nHost: evil.test:{site}\r\n{_auth(p)}\r\n".encode()))
     assert out.startswith(b"HTTP/1.1 403")
     assert refused == 1 and _Fixture.hits == []
 
 
 def test_proxy_answers_502_for_a_name_that_does_not_resolve(names):
     out, refused = _run_with_proxy(lambda p: _exchange(
-        p.url, b"CONNECT nowhere.test:443 HTTP/1.1\r\n\r\n"))
+        p.url, f"CONNECT nowhere.test:443 HTTP/1.1\r\n{_auth(p)}\r\n".encode()))
     assert out.startswith(b"HTTP/1.1 502") and refused == 0
 
 
@@ -179,21 +186,23 @@ def test_proxy_answers_400_for_a_malformed_request(names):
     assert out.startswith(b"HTTP/1.1 400")
 
 
-@pytest.mark.parametrize("request_bytes", [
-    b"CONNECT example.com:99999 HTTP/1.1\r\n\r\n",
-    b"CONNECT example.com:abc HTTP/1.1\r\n\r\n",
-    b"GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+@pytest.mark.parametrize("request_head", [
+    "CONNECT example.com:99999 HTTP/1.1\r\n",
+    "CONNECT example.com:abc HTTP/1.1\r\n",
+    "GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n",
 ])
-def test_proxy_answers_400_for_a_bad_port(names, request_bytes):
-    out, refused = _run_with_proxy(lambda p: _exchange(p.url, request_bytes))
+def test_proxy_answers_400_for_a_bad_port(names, request_head):
+    out, refused = _run_with_proxy(lambda p: _exchange(
+        p.url, f"{request_head}{_auth(p)}\r\n".encode()))
     assert out.startswith(b"HTTP/1.1 400") and refused == 0
 
 
 def test_proxy_forwards_plain_http_without_proxy_headers(site, names, loopback_counts_as_public):
-    req = (f"GET http://stable.test:{site}/r?x=1 HTTP/1.1\r\nHost: stable.test:{site}\r\n"
-           f"Proxy-Authorization: Basic c2VjcmV0\r\nProxy-Connection: keep-alive\r\n"
-           f"X-Kept: yes\r\n\r\n").encode()
-    out, refused = _run_with_proxy(lambda p: _exchange(p.url, req))
+    def req(p):
+        return (f"GET http://stable.test:{site}/r?x=1 HTTP/1.1\r\nHost: stable.test:{site}\r\n"
+                f"{_auth(p)}Proxy-Connection: keep-alive\r\n"
+                f"X-Kept: yes\r\n\r\n").encode()
+    out, refused = _run_with_proxy(lambda p: _exchange(p.url, req(p)))
     assert out.startswith(b"HTTP/1.0 200") or out.startswith(b"HTTP/1.1 200")
     assert MARKER.encode() in out and refused == 0
     assert _Fixture.hits == ["/r?x=1"]
@@ -206,7 +215,7 @@ def test_proxy_tunnels_connect_when_the_address_passes(site, names, loopback_cou
     async def tunnel(proxy):
         host, port = proxy.url.removeprefix("http://").split(":")
         reader, writer = await asyncio.open_connection(host, int(port))
-        writer.write(f"CONNECT stable.test:{site} HTTP/1.1\r\n\r\n".encode())
+        writer.write(f"CONNECT stable.test:{site} HTTP/1.1\r\n{_auth(proxy)}\r\n".encode())
         await writer.drain()
         established = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
         writer.write(f"GET /t HTTP/1.1\r\nHost: stable.test:{site}\r\nConnection: close\r\n\r\n".encode())
@@ -219,6 +228,127 @@ def test_proxy_tunnels_connect_when_the_address_passes(site, names, loopback_cou
     assert out.startswith(b"HTTP/1.1 200 Connection Established")
     assert MARKER.encode() in out and refused == 0
     assert _Fixture.hits == ["/t"]
+
+
+@pytest.fixture
+def keepalive_site():
+    """A raw upstream that ignores Connection: close. It answers the first request and
+    keeps the connection open, recording every byte it receives until the client side
+    goes quiet for 0.5 s."""
+    received = bytearray()
+    server = socket.create_server(("127.0.0.1", 0))
+    server.settimeout(10)
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        conn.settimeout(0.5)
+        answered = False
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(65536)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                received.extend(data)
+                if not answered and b"\r\n\r\n" in received:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    answered = True
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield server.getsockname()[1], received, thread
+    server.close()
+
+
+def test_proxy_relays_one_request_per_plain_http_connection(keepalive_site, names,
+                                                             loopback_counts_as_public):
+    port, received, thread = keepalive_site
+
+    async def two_requests(p):
+        first = (f"GET http://stable.test:{port}/one HTTP/1.1\r\nHost: stable.test:{port}\r\n"
+                 f"{_auth(p)}\r\n")
+        second = (f"GET http://evil.test:{port}/two HTTP/1.1\r\nHost: evil.test:{port}\r\n"
+                  f"{_auth(p)}\r\n")
+        return await _exchange(p.url, (first + second).encode())
+
+    out, refused = _run_with_proxy(two_requests)
+    thread.join(10)
+    assert out.endswith(b"ok") and refused == 0
+    assert bytes(received).startswith(b"GET /one HTTP/1.1\r\n")
+    assert b"/two" not in received and b"Proxy-Authorization" not in received
+
+
+def test_proxy_forwards_exactly_the_request_body(keepalive_site, names, loopback_counts_as_public):
+    port, received, thread = keepalive_site
+
+    async def post(p):
+        head = (f"POST http://stable.test:{port}/form HTTP/1.1\r\nHost: stable.test:{port}\r\n"
+                f"Content-Length: 5\r\n{_auth(p)}\r\n")
+        return await _exchange(p.url, head.encode() + b"hello" + b"EXTRA-BYTES")
+
+    out, _ = _run_with_proxy(post)
+    thread.join(10)
+    assert out.endswith(b"ok")
+    assert bytes(received).endswith(b"\r\n\r\nhello")
+    assert b"EXTRA-BYTES" not in received
+
+
+@pytest.mark.parametrize("framing, status", [
+    ("Transfer-Encoding: chunked\r\n", b"HTTP/1.1 411"),
+    ("Content-Length: 5\r\nContent-Length: 6\r\n", b"HTTP/1.1 400"),
+    ("Content-Length: -1\r\n", b"HTTP/1.1 400"),
+])
+def test_proxy_refuses_a_plain_http_body_it_cannot_bound(site, names, loopback_counts_as_public,
+                                                          framing, status):
+    out, refused = _run_with_proxy(lambda p: _exchange(p.url, (
+        f"POST http://stable.test:{site}/ HTTP/1.1\r\nHost: stable.test:{site}\r\n"
+        f"{framing}{_auth(p)}\r\n").encode()))
+    assert out.startswith(status) and refused == 0
+    assert _Fixture.hits == []
+
+
+def _unauthorized_attempt(site, request_head, header):
+    async def main():
+        async with PublicOnlyProxy() as proxy:
+            line = header(proxy) if callable(header) else header
+            out = await _exchange(proxy.url, f"{request_head}{line}\r\n".encode())
+            return out, proxy.unauthorized, proxy.refused
+    return asyncio.run(main())
+
+
+_WRONG_CREDENTIALS = {
+    "missing": "",
+    "wrong password": lambda p: _auth(p, password="not-the-password"),
+    "wrong username": lambda p: _auth(p, username="someone"),
+    "another proxy's credentials": lambda p: _auth(PublicOnlyProxy()),
+    "bearer scheme": lambda p: f"Proxy-Authorization: Bearer {p.password}\r\n",
+}
+
+
+@pytest.mark.parametrize("header", list(_WRONG_CREDENTIALS.values()), ids=list(_WRONG_CREDENTIALS))
+@pytest.mark.parametrize("method", ["CONNECT", "GET"])
+def test_proxy_refuses_a_request_without_its_credentials(site, names, loopback_counts_as_public,
+                                                          method, header):
+    # The destination would pass the address check, so only the credentials refuse it.
+    if method == "CONNECT":
+        head = f"CONNECT stable.test:{site} HTTP/1.1\r\n"
+    else:
+        head = f"GET http://stable.test:{site}/ HTTP/1.1\r\nHost: stable.test:{site}\r\n"
+    out, unauthorized, refused = _unauthorized_attempt(site, head, header)
+    assert out.startswith(b"HTTP/1.1 407")
+    assert b'Proxy-Authenticate: Basic realm="koi"' in out
+    assert unauthorized == 1 and refused == 0
+    assert _Fixture.hits == []
+
+
+def test_each_proxy_makes_its_own_password():
+    a, b = PublicOnlyProxy(), PublicOnlyProxy()
+    assert a.password != b.password and len(a.password) >= 40
 
 
 def test_proxy_stops_listening_on_exit():
@@ -312,6 +442,7 @@ def test_playwright_sends_all_traffic_through_the_checked_proxy(monkeypatch):
     assert MARKER in html
     proxy = launched["proxy"]
     assert proxy["server"].startswith("http://127.0.0.1:")
+    assert proxy["username"] == "koi" and len(proxy["password"]) >= 40
     assert "bypass" not in proxy  # Playwright then proxies loopback too
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in launched["args"]
     assert during["listening"] is True
@@ -338,7 +469,7 @@ def test_scrapling_sends_all_traffic_through_the_checked_proxy(monkeypatch):
         @staticmethod
         def fetch(url, **kwargs):
             seen.update(kwargs)
-            seen["listening"] = _listening(kwargs["proxy"])
+            seen["listening"] = _listening(kwargs["proxy"]["server"])
 
             class Page:
                 html_content = f"<html><body>{MARKER}{'x' * 120}</body></html>"
@@ -349,10 +480,11 @@ def test_scrapling_sends_all_traffic_through_the_checked_proxy(monkeypatch):
     monkeypatch.setattr(web_fetcher, "_PROXY_URL", "")
     html = asyncio.run(web_fetcher.fetch_html_with_scrapling("https://example.org/"))
     assert MARKER in html
-    assert seen["proxy"].startswith("http://127.0.0.1:")
+    assert seen["proxy"]["server"].startswith("http://127.0.0.1:")
+    assert seen["proxy"]["username"] == "koi" and len(seen["proxy"]["password"]) >= 40
     assert seen["listening"] is True
     assert seen["block_webrtc"] is True
-    assert not _listening(seen["proxy"])
+    assert not _listening(seen["proxy"]["server"])
 
 
 def test_scrapling_uses_the_operator_proxy_when_configured(monkeypatch):

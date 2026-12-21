@@ -413,7 +413,8 @@ class TestApplyEntity:
         assert row is not None
         assert row["entity_text"] == f"Test Person {uid}"
         assert row["entity_type"] == "Person"
-        assert "TP" in row["aliases"]
+        # Aliases are stored in the resolver's normalized form (normalize_alias_list).
+        assert row["aliases"] == ["tp"]
 
     @pytest.mark.anyio
     async def test_upsert_existing_entity(self, conn):

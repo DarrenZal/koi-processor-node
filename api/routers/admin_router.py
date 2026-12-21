@@ -922,10 +922,10 @@ def create_router(pool) -> APIRouter:
             except HTTPException:
                 await tx.rollback()
                 raise
-            except Exception as e:
+            except Exception:
                 await tx.rollback()
                 logger.exception("entity merge failed loser=%s survivor=%s", loser, survivor)
-                raise HTTPException(status_code=500, detail=f"merge failed: {e}")
+                raise HTTPException(status_code=500, detail="merge failed; see the server log")
 
         total = _total(rewired)
         logger.info(
@@ -1012,11 +1012,11 @@ def create_router(pool) -> APIRouter:
             except HTTPException:
                 await tx.rollback()
                 raise
-            except Exception as e:
+            except Exception:
                 await tx.rollback()
                 logger.exception(
                     "entity retype failed uri=%s new_type=%s", old_uri, canon_new_type)
-                raise HTTPException(status_code=500, detail=f"retype failed: {e}")
+                raise HTTPException(status_code=500, detail="retype failed; see the server log")
 
         logger.info(
             "entity_retype %s uri=%s -> %s (%s -> %s) merged_into_existing=%s "
@@ -1221,10 +1221,10 @@ def create_router(pool) -> APIRouter:
             except HTTPException:
                 await tx.rollback()
                 raise
-            except Exception as e:
+            except Exception:
                 await tx.rollback()
                 logger.exception("entity close failed uri=%s status=%s", uri, status)
-                raise HTTPException(status_code=500, detail=f"close failed: {e}")
+                raise HTTPException(status_code=500, detail="close failed; see the server log")
 
         logger.info("entity_close %s uri=%s %s->%s by=%s",
                     "DRY_RUN" if body.dry_run else "APPLIED", uri,
