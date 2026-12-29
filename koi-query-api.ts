@@ -24,6 +24,13 @@ import {
   selectDocumentsForExtraction
 } from "./adaptive-features.ts";
 
+import {
+  entityVisibleToAnonSql,
+  entityResolvePrivacyClause,
+  neighborhoodEdgePrivacyClause,
+  aliasLookupParam,
+} from "./entity-graph-privacy.ts";
+
 // Import canonical response envelope types (Session D1)
 import {
   type KoiResponseEnvelope,
@@ -425,6 +432,24 @@ function buildPrivacyFilter(isAuthenticated: boolean, tableAlias: string = 'm'):
   }
   // Unauthenticated users only see public data
   return ` AND (${tableAlias}.is_private = FALSE OR ${tableAlias}.is_private IS NULL)`;
+}
+
+// Whether an entity (by fuseki_uri) may be shown to an anonymous caller. Private-only
+// entities -- linked to documents, all of them private -- are hidden; see
+// entity-graph-privacy.ts. Used to gate the resolved entity on the neighborhood
+// endpoints so a private-only entity looks "not found" to anonymous callers.
+async function isEntityVisibleToAnon(fusekiUri: string): Promise<boolean> {
+  try {
+    const result = await pool.query(
+      `SELECT ${entityVisibleToAnonSql('$1')} AS visible`,
+      [fusekiUri],
+    );
+    return result.rows[0]?.visible === true;
+  } catch (error) {
+    // Fail closed: if the visibility check errors, treat the entity as hidden.
+    console.error('Entity anon-visibility check error:', error);
+    return false;
+  }
 }
 
 // Get 1-hop neighbors from koi_relationships for graph expansion
@@ -3551,7 +3576,7 @@ const DEFAULT_TYPE_PRIORITY: Record<string, number> = {
 
 // Polysemy-aware entity resolution endpoint with ledger entity support
 // GET /api/koi/entity/resolve?label=...&type_hint=...&limit=5
-// Supports: normalized_text match, ledger_id exact match, aliases JSONB containment
+// Supports: normalized_text match, ledger_id exact match, aliases TEXT[] containment
 app.get('/api/koi/entity/resolve', async (req, res) => {
   try {
     const label = (req.query.label as string || '').trim();
@@ -3567,13 +3592,22 @@ app.get('/api/koi/entity/resolve', async (req, res) => {
       return res.status(400).json({ error: 'label parameter is required' });
     }
 
-    // Prepare alias lookup key (for JSONB containment)
-    const aliasLookupKey = JSON.stringify([label.toLowerCase()]);
+    // Entity-graph privacy: anonymous callers must not resolve to private-only
+    // entities (see entity-graph-privacy.ts). A valid @regen.network session token
+    // lifts the filter.
+    const authHeader = req.headers['authorization'] as string | undefined;
+    const sessionToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+    const isAuthenticated = !!(await validateSessionToken(sessionToken));
+    const privacyClause = entityResolvePrivacyClause(isAuthenticated);
+
+    // Prepare alias lookup key. aliases is TEXT[] on live databases (migration 036), matched with
+    // `aliases @> ARRAY[$3]::text[]`, so the bound value is the plain lowercased label.
+    const aliasLookupKey = aliasLookupParam(label);
 
     // Query for entity variants matching:
     // 1. ledger_id exact match (e.g., "C02", "C02-003") - highest priority for ledger entities
     // 2. normalized_text exact match - standard KOI resolution
-    // 3. aliases JSONB containment - fuzzy alias matching
+    // 3. aliases TEXT[] containment - fuzzy alias matching
     const query = `
       WITH entity_matches AS (
         SELECT
@@ -3593,13 +3627,13 @@ app.get('/api/koi/entity/resolve', async (req, res) => {
           CASE
             WHEN UPPER(ledger_id) = UPPER($2) THEN 'ledger_id'
             WHEN LOWER(TRIM(normalized_text)) = ANY($1) THEN 'normalized_text'
-            WHEN aliases @> $3::jsonb THEN 'alias'
+            WHEN aliases @> ARRAY[$3]::text[] THEN 'alias'
             ELSE 'unknown'
           END as match_type
         FROM entity_registry
-        WHERE UPPER(ledger_id) = UPPER($2)
+        WHERE (UPPER(ledger_id) = UPPER($2)
            OR LOWER(TRIM(normalized_text)) = ANY($1)
-           OR (aliases IS NOT NULL AND aliases @> $3::jsonb)
+           OR (aliases IS NOT NULL AND aliases @> ARRAY[$3]::text[]))${privacyClause}
       ),
       rel_counts AS (
         SELECT
@@ -3759,10 +3793,11 @@ app.get('/api/koi/entity/resolve', async (req, res) => {
     });
 
   } catch (error) {
+    // Do not echo the exception message to the caller: it can carry SQL and
+    // connection detail (this endpoint previously leaked a text[]/jsonb SQL error).
     console.error('Entity resolve error:', error);
     res.status(500).json({
-      error: 'Entity resolution failed',
-      message: error instanceof Error ? error.message : 'Unknown error'
+      error: 'Entity resolution failed'
     });
   }
 });
@@ -4089,8 +4124,20 @@ app.get('/api/koi/entity/neighborhood', async (req, res) => {
       return res.status(400).json({ error: 'direction must be one of: out, in, both' });
     }
 
+    // Entity-graph privacy: a valid @regen.network session token lifts the filter;
+    // anonymous callers get private-only entities excluded (see entity-graph-privacy.ts).
+    const authHeader = req.headers['authorization'] as string | undefined;
+    const sessionToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+    const isAuthenticated = !!(await validateSessionToken(sessionToken));
+
     // Resolve entity
-    const resolved = await resolveEntityInternal(label, uri, typeHint);
+    let resolved = await resolveEntityInternal(label, uri, typeHint);
+
+    // Hide private-only entities from anonymous callers: a private-only target
+    // resolves to "not found" so its existence, name and graph never leak.
+    if (resolved && !isAuthenticated && !(await isEntityVisibleToAnon(resolved.uri))) {
+      resolved = null;
+    }
 
     if (!resolved) {
       return res.json({
@@ -4131,7 +4178,7 @@ app.get('/api/koi/entity/neighborhood', async (req, res) => {
             ELSE 'in'
           END as direction
         FROM koi_relationships r
-        WHERE 1=1 ${directionClause}
+        WHERE 1=1 ${directionClause}${neighborhoodEdgePrivacyClause(isAuthenticated)}
         ORDER BY r.occurrence_count DESC, r.confidence DESC NULLS LAST
         LIMIT $2
       ),
@@ -4251,10 +4298,10 @@ app.get('/api/koi/entity/neighborhood', async (req, res) => {
     });
 
   } catch (error) {
+    // Do not echo the exception message to the caller (SQL/connection detail).
     console.error('Neighborhood query error:', error);
     res.status(500).json({
-      error: 'Neighborhood query failed',
-      message: error instanceof Error ? error.message : 'Unknown error'
+      error: 'Neighborhood query failed'
     });
   }
 });
@@ -4379,10 +4426,10 @@ app.get('/api/koi/entity/documents', async (req, res) => {
     });
 
   } catch (error) {
+    // Do not echo the exception message to the caller (SQL/connection detail).
     console.error('Entity documents query error:', error);
     res.status(500).json({
-      error: 'Entity documents query failed',
-      message: error instanceof Error ? error.message : 'Unknown error'
+      error: 'Entity documents query failed'
     });
   }
 });
@@ -4453,6 +4500,14 @@ app.post('/api/koi/entity', async (req, res) => {
         return res.status(400).json(envelope);
       }
 
+      // Entity-graph privacy: anonymous callers must not resolve to private-only
+      // entities (see entity-graph-privacy.ts). A valid @regen.network session token
+      // lifts the filter.
+      const authHeader = req.headers['authorization'] as string | undefined;
+      const sessionToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+      const isAuthenticated = !!(await validateSessionToken(sessionToken));
+      const privacyClause = entityResolvePrivacyClause(isAuthenticated);
+
       const query = `
         WITH entity_matches AS (
           SELECT
@@ -4463,7 +4518,7 @@ app.post('/api/koi/entity', async (req, res) => {
             occurrence_count,
             fuseki_uri
           FROM entity_registry
-          WHERE LOWER(TRIM(normalized_text)) = ANY($1)
+          WHERE LOWER(TRIM(normalized_text)) = ANY($1)${privacyClause}
         ),
         rel_counts AS (
           SELECT
@@ -4617,7 +4672,19 @@ app.post('/api/koi/entity', async (req, res) => {
         return res.status(400).json(envelope);
       }
 
-      const resolved = await resolveEntityInternal(labelValue, uriValue, typeHintValue);
+      // Entity-graph privacy: a valid @regen.network session token lifts the filter;
+      // anonymous callers get private-only entities excluded (see entity-graph-privacy.ts).
+      const authHeader = req.headers['authorization'] as string | undefined;
+      const sessionToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+      const isAuthenticated = !!(await validateSessionToken(sessionToken));
+
+      let resolved = await resolveEntityInternal(labelValue, uriValue, typeHintValue);
+
+      // Hide private-only entities from anonymous callers: a private-only target
+      // resolves to "not found" so its existence, name and graph never leak.
+      if (resolved && !isAuthenticated && !(await isEntityVisibleToAnon(resolved.uri))) {
+        resolved = null;
+      }
 
       if (!resolved) {
         toolTrace.push({
@@ -4666,7 +4733,7 @@ app.post('/api/koi/entity', async (req, res) => {
               ELSE 'in'
             END as direction
           FROM koi_relationships r
-          WHERE 1=1 ${directionClause}
+          WHERE 1=1 ${directionClause}${neighborhoodEdgePrivacyClause(isAuthenticated)}
           ORDER BY r.occurrence_count DESC, r.confidence DESC NULLS LAST
           LIMIT $2
         ),
@@ -4951,12 +5018,14 @@ app.post('/api/koi/entity', async (req, res) => {
     }
 
   } catch (error) {
+    // Do not echo the exception message to the caller (SQL/connection detail);
+    // still inspect it internally to decide retryability.
     console.error('Entity query error:', error);
+    const rawMessage = error instanceof Error ? error.message : '';
     const koiError: KoiError = {
       code: 'ENTITY_QUERY_ERROR',
-      message: error instanceof Error ? error.message : 'Unknown error',
-      retryable: error instanceof Error &&
-        (error.message.includes('timeout') || error.message.includes('connection')),
+      message: 'Entity query failed',
+      retryable: rawMessage.includes('timeout') || rawMessage.includes('connection'),
     };
     if (koiError.retryable) {
       koiError.retry_after_ms = 1000;
@@ -5860,12 +5929,34 @@ app.get('/api/koi/debug-entity', async (req, res) => {
 
 console.log('[Init] Debug endpoints registered');
 
+// entity_public_status powers the anonymous entity-graph privacy filter
+// (entity-graph-privacy.ts). Keep it fresh here so the filter stays an indexed lookup.
+// REFRESH ... CONCURRENTLY does not block reads; failures are logged, never fatal (the
+// filter fails closed if the view is missing). Interval via ENTITY_STATUS_REFRESH_MS
+// (default 10 min); the matview is populated at creation (migration 149), so the first
+// CONCURRENTLY refresh here is valid.
+const ENTITY_STATUS_REFRESH_MS = parseInt(process.env.ENTITY_STATUS_REFRESH_MS || '600000', 10);
+let entityStatusRefreshing = false;
+async function refreshEntityPublicStatus(): Promise<void> {
+  if (entityStatusRefreshing) return;
+  entityStatusRefreshing = true;
+  try {
+    await pool.query('REFRESH MATERIALIZED VIEW CONCURRENTLY entity_public_status');
+  } catch (error) {
+    console.error('entity_public_status refresh failed:', error instanceof Error ? error.message : error);
+  } finally {
+    entityStatusRefreshing = false;
+  }
+}
+
 app.listen(PORT, () => {
   console.log(`🚀 KOI Query API running on http://localhost:${PORT}`);
   console.log(`📊 Health check: http://localhost:${PORT}/api/koi/health`);
   console.log(`🔍 Query endpoint: POST http://localhost:${PORT}/api/koi/query`);
   console.log(`🔧 Debug: GET http://localhost:${PORT}/api/koi/ping`);
   console.log(`🧬 Polysemy rerank: ENABLE=${process.env.ENABLE_POLYSEMY_RERANK}, DEBUG=${process.env.DEBUG_POLYSEMY_RERANK}`);
+  void refreshEntityPublicStatus();
+  setInterval(() => { void refreshEntityPublicStatus(); }, ENTITY_STATUS_REFRESH_MS);
 });
 
 export default app;

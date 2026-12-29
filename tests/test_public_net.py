@@ -12,6 +12,7 @@ import base64
 import http.server
 import socket
 import threading
+import time
 
 import pytest
 
@@ -231,43 +232,56 @@ def test_proxy_tunnels_connect_when_the_address_passes(site, names, loopback_cou
 
 
 @pytest.fixture
-def keepalive_site():
-    """A raw upstream that ignores Connection: close. It answers the first request and
-    keeps the connection open, recording every byte it receives until the client side
-    goes quiet for 0.5 s."""
-    received = bytearray()
-    server = socket.create_server(("127.0.0.1", 0))
-    server.settimeout(10)
+def raw_site():
+    """Starts a raw upstream that ignores Connection: close. It answers the first request
+    after ``delay`` seconds and keeps the connection open, recording every byte it
+    receives until the client side goes quiet for ``idle`` seconds or closes."""
+    servers = []
 
-    def serve():
-        try:
-            conn, _ = server.accept()
-        except OSError:
-            return
-        conn.settimeout(0.5)
-        answered = False
-        with conn:
-            while True:
-                try:
-                    data = conn.recv(65536)
-                except socket.timeout:
-                    break
-                if not data:
-                    break
-                received.extend(data)
-                if not answered and b"\r\n\r\n" in received:
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    answered = True
+    def start(delay=0.0, idle=0.5):
+        received = bytearray()
+        server = socket.create_server(("127.0.0.1", 0))
+        server.settimeout(10)
+        servers.append(server)
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    yield server.getsockname()[1], received, thread
-    server.close()
+        def serve():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            conn.settimeout(idle)
+            answered = False
+            with conn:
+                while True:
+                    try:
+                        data = conn.recv(65536)
+                    except (socket.timeout, OSError):
+                        break
+                    if not data:
+                        break
+                    received.extend(data)
+                    if not answered and b"\r\n\r\n" in received:
+                        time.sleep(delay)
+                        try:
+                            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        except OSError:
+                            break
+                        answered = True
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return server.getsockname()[1], received, thread
+
+    yield start
+    for server in servers:
+        server.close()
 
 
-def test_proxy_relays_one_request_per_plain_http_connection(keepalive_site, names,
+def test_proxy_relays_one_request_per_plain_http_connection(raw_site, names,
                                                              loopback_counts_as_public):
-    port, received, thread = keepalive_site
+    """Two pipelined requests: the second never reaches the upstream, and the client
+    gets 502 at once instead of waiting for an answer to the first."""
+    port, received, thread = raw_site(delay=0.5)
 
     async def two_requests(p):
         first = (f"GET http://stable.test:{port}/one HTTP/1.1\r\nHost: stable.test:{port}\r\n"
@@ -278,24 +292,87 @@ def test_proxy_relays_one_request_per_plain_http_connection(keepalive_site, name
 
     out, refused = _run_with_proxy(two_requests)
     thread.join(10)
-    assert out.endswith(b"ok") and refused == 0
+    assert out.startswith(b"HTTP/1.1 502") and refused == 0
     assert bytes(received).startswith(b"GET /one HTTP/1.1\r\n")
     assert b"/two" not in received and b"Proxy-Authorization" not in received
 
 
-def test_proxy_forwards_exactly_the_request_body(keepalive_site, names, loopback_counts_as_public):
-    port, received, thread = keepalive_site
+@pytest.mark.parametrize("extra", [b"", b"EXTRA-BYTES"], ids=["exact", "bytes-past-the-body"])
+def test_proxy_forwards_exactly_the_request_body(raw_site, names, loopback_counts_as_public,
+                                                 extra):
+    port, received, thread = raw_site(delay=0.5)
 
     async def post(p):
         head = (f"POST http://stable.test:{port}/form HTTP/1.1\r\nHost: stable.test:{port}\r\n"
                 f"Content-Length: 5\r\n{_auth(p)}\r\n")
-        return await _exchange(p.url, head.encode() + b"hello" + b"EXTRA-BYTES")
+        return await _exchange(p.url, head.encode() + b"hello" + extra)
+
+    out, _ = _run_with_proxy(post)
+    thread.join(10)
+    if extra:  # sent before any answer: 502 at once, and the extra bytes go nowhere
+        assert out.startswith(b"HTTP/1.1 502")
+    else:
+        assert out.endswith(b"ok")
+    assert bytes(received).endswith(b"\r\n\r\nhello")
+    assert b"EXTRA-BYTES" not in received
+
+
+def test_proxy_closes_a_reused_connection_at_once(raw_site, names, loopback_counts_as_public):
+    """After a full response, a second request on the same connection closes it right
+    away, though the upstream holds its side open for 5 s."""
+    port, received, thread = raw_site(idle=5)
+
+    async def reuse(p):
+        host, proxy_port = p.url.removeprefix("http://").split(":")
+        reader, writer = await asyncio.open_connection(host, int(proxy_port))
+        writer.write((f"GET http://stable.test:{port}/one HTTP/1.1\r\n"
+                      f"Host: stable.test:{port}\r\n{_auth(p)}\r\n").encode())
+        await writer.drain()
+        first = await asyncio.wait_for(reader.readuntil(b"\r\n\r\nok"), 10)
+        writer.write((f"GET http://stable.test:{port}/two HTTP/1.1\r\n"
+                      f"Host: stable.test:{port}\r\n{_auth(p)}\r\n").encode())
+        await writer.drain()
+        started = time.monotonic()
+        try:
+            rest = await asyncio.wait_for(reader.read(), 10)
+        except ConnectionResetError:
+            rest = b""
+        elapsed = time.monotonic() - started
+        writer.close()
+        return first, rest, elapsed
+
+    (first, rest, elapsed), refused = _run_with_proxy(reuse)
+    thread.join(10)
+    assert first.startswith(b"HTTP/1.1 200") and rest == b"" and refused == 0
+    assert elapsed < 2, f"the proxy held the reused connection for {elapsed:.1f} s"
+    assert b"/two" not in received
+
+
+@pytest.mark.parametrize("header", ["X-A: 1\nX-Injected: yes", "X-A: 1\rX-Injected: yes",
+                                    "X-A: 1\r\n X-Folded: yes", "X-A: 1\r\n\tX-Folded: yes"],
+                         ids=["bare-lf", "bare-cr", "obs-fold-sp", "obs-fold-tab"])
+def test_proxy_answers_400_for_a_bare_cr_lf_or_folded_line(site, names, loopback_counts_as_public,
+                                                           header):
+    out, refused = _run_with_proxy(lambda p: _exchange(p.url, (
+        f"GET http://stable.test:{site}/t HTTP/1.1\r\nHost: stable.test:{site}\r\n"
+        f"{header}\r\n{_auth(p)}\r\n").encode()))
+    assert out.startswith(b"HTTP/1.1 400") and refused == 0
+    assert _Fixture.hits == []
+
+
+def test_proxy_does_not_forward_expect(raw_site, names, loopback_counts_as_public):
+    port, received, thread = raw_site()
+
+    async def post(p):
+        head = (f"POST http://stable.test:{port}/form HTTP/1.1\r\nHost: stable.test:{port}\r\n"
+                f"Expect: 100-continue\r\nContent-Length: 5\r\n{_auth(p)}\r\n")
+        return await _exchange(p.url, head.encode() + b"hello")
 
     out, _ = _run_with_proxy(post)
     thread.join(10)
     assert out.endswith(b"ok")
+    assert b"expect" not in bytes(received).lower()
     assert bytes(received).endswith(b"\r\n\r\nhello")
-    assert b"EXTRA-BYTES" not in received
 
 
 @pytest.mark.parametrize("framing, status", [

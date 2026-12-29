@@ -206,6 +206,11 @@ def _public_only_adapter_class():
 # ---------------------------------------------------------------------------
 
 _HOP_BY_HOP = {b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization"}
+# Not forwarded on the plain HTTP path. Expect: the proxy reads the whole body before
+# it relays any response, so an interim 100 Continue could only arrive after the body.
+# Without Expect the upstream sends none, and a client that asked for one sends its body
+# when its own wait runs out.
+_NOT_FORWARDED = _HOP_BY_HOP | {b"expect"}
 _REFUSED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 _BAD_GATEWAY = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 _BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -226,10 +231,13 @@ class PublicOnlyProxy:
     proxy, so another local process cannot use the proxy while it runs. It answers
     CONNECT (HTTPS and websockets) by opening the checked connection and relaying
     bytes, and forwards one absolute-form plain HTTP request per connection with
-    ``Connection: close``: the request head, then exactly Content-Length body bytes,
-    and nothing else the client sends. A request without the credentials gets 407, a
-    plain HTTP request with Transfer-Encoding gets 411, a refused host gets 403, a name
-    that does not resolve or a failed connection gets 502.
+    ``Connection: close`` and without ``Expect``: the request head, then exactly
+    Content-Length body bytes, and nothing else the client sends. If the client sends
+    more on that connection, the proxy stops: 502 when no response has been relayed
+    yet, otherwise it closes the connection. A request head with a bare CR or LF gets
+    400, a request without the credentials gets 407, a plain HTTP request with
+    Transfer-Encoding gets 411, a refused host gets 403, a name that does not resolve
+    or a failed connection gets 502.
     """
 
     def __init__(self, connect_timeout: float = 30.0, head_timeout: float = 30.0):
@@ -312,6 +320,14 @@ class PublicOnlyProxy:
             except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                 return
 
+            lines = head[:-4].split(b"\r\n")
+            if (any(b"\r" in line or b"\n" in line for line in lines)
+                    or any(line[:1] in (b" ", b"\t") for line in lines[1:])):
+                # A bare CR or LF, or a folded header line (RFC 9112 5.2 obs-fold): an
+                # upstream could read it differently from this proxy and see a header
+                # the proxy never checked, or join it to a header the proxy dropped.
+                writer.write(_BAD_REQUEST)
+                return
             request_line, _, header_block = head[:-4].partition(b"\r\n")
             parts = request_line.split(b" ")
             if len(parts) != 3:
@@ -365,7 +381,7 @@ class PublicOnlyProxy:
                 if dest.query:
                     path += "?" + dest.query
                 kept = [line for line in header_block.split(b"\r\n")
-                        if line and line.split(b":", 1)[0].strip().lower() not in _HOP_BY_HOP]
+                        if line and line.split(b":", 1)[0].strip().lower() not in _NOT_FORWARDED]
                 up_reader, up_writer = await self._open(host, port)
                 up_writer.write(b" ".join([method, path.encode("latin-1"), version]) + b"\r\n"
                                 + b"".join(line + b"\r\n" for line in kept)
@@ -375,9 +391,8 @@ class PublicOnlyProxy:
                 # One request per connection. Whatever the client sends after this
                 # request's body is never relayed, so a client that reuses the
                 # connection cannot send a second request, which would carry the proxy
-                # credentials and might name another host, to this upstream. The
-                # connection closes when the upstream does.
-                await _relay(up_reader, writer)
+                # credentials and might name another host, to this upstream.
+                await _relay_response(reader, up_reader, writer)
                 return
 
             await asyncio.gather(_relay(reader, up_writer), _relay(up_reader, writer),
@@ -435,6 +450,62 @@ async def _copy_exactly(src: asyncio.StreamReader, dst: asyncio.StreamWriter, n:
         dst.write(data)
         await dst.drain()
         n -= len(data)
+
+
+async def _relay_response(reader: asyncio.StreamReader, up_reader: asyncio.StreamReader,
+                          writer: asyncio.StreamWriter) -> None:
+    """Relay the upstream's response to the client until the upstream closes.
+
+    The client may send nothing more on this connection. If it does (a second request
+    on a reused connection, or bytes past the stated body), stop at once: answer 502
+    when none of the response has been relayed yet, otherwise just return so the caller
+    closes the connection. Either way the client does not wait on a connection that will
+    never read its next request, for as long as an upstream that ignores
+    ``Connection: close`` keeps it open.
+    """
+    relayed = False
+
+    async def response() -> None:
+        nonlocal relayed
+        while True:
+            data = await up_reader.read(65536)
+            if not data:
+                return
+            relayed = True
+            writer.write(data)
+            await writer.drain()
+
+    relay = asyncio.ensure_future(response())
+    watch: Optional[asyncio.Future] = asyncio.ensure_future(reader.read(1))
+    try:
+        while True:
+            done, _ = await asyncio.wait({t for t in (relay, watch) if t is not None},
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if watch is not None and watch in done:
+                try:
+                    extra = watch.result()
+                except (ConnectionError, OSError):
+                    return  # the client is gone
+                if extra:
+                    logger.info("browser_proxy: client sent more after its request; closing")
+                    if not relayed:
+                        writer.write(_BAD_GATEWAY)
+                    return
+                watch = None  # the client finished sending; keep relaying
+            if relay in done:
+                relay.result()
+                return
+    finally:
+        pending = []
+        for t in (relay, watch):
+            if t is None:
+                continue
+            if not t.done():
+                t.cancel()
+                pending.append(t)
+            elif not t.cancelled():
+                t.exception()  # retrieved, so asyncio does not log it as unhandled
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _relay(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
